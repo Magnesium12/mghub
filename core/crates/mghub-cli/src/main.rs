@@ -1,0 +1,229 @@
+//! Headless mghub peer.
+//!
+//! Runs a full node (identity, discovery, TLS, pairing) with no UI and prints
+//! machine-readable events to stdout. Useful for two-process integration tests
+//! on one machine and as a long-running peer on headless Linux boxes.
+//!
+//! ```text
+//! mghub-cli --dir ~/.local/share/mghub --name Laptop run --offer --yes
+//! mghub-cli --dir /tmp/phone-data --name Phone run --join mghub://pair?...
+//! mghub-cli --dir /tmp/phone-data --name Phone run --join 192.168.1.20:41234 --yes
+//! ```
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mghub_core::state::{NodeState, PairingUi};
+use mghub_core::{Node, NodeConfig};
+use tracing_subscriber::EnvFilter;
+
+struct Args {
+    dir: PathBuf,
+    name: String,
+    mdns: bool,
+    run: bool,
+    offer: bool,
+    join: Option<String>,
+    yes: bool,
+    seconds: Option<u64>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        dir: PathBuf::from(".mghub"),
+        name: "mghub-device".into(),
+        mdns: true,
+        run: false,
+        offer: false,
+        join: None,
+        yes: false,
+        seconds: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--dir" => args.dir = PathBuf::from(it.next().ok_or("--dir needs a value")?),
+            "--name" => args.name = it.next().ok_or("--name needs a value")?,
+            "--no-mdns" => args.mdns = false,
+            "--offer" => args.offer = true,
+            "--join" => args.join = Some(it.next().ok_or("--join needs a value")?),
+            "--yes" => args.yes = true,
+            "--seconds" => {
+                let value = it.next().ok_or("--seconds needs a value")?;
+                args.seconds = Some(value.parse().map_err(|_| "--seconds must be a number")?);
+            }
+            "run" => args.run = true,
+            "-h" | "--help" => {
+                println!("usage: mghub-cli --dir DIR --name NAME run [--offer] [--join URI|HOST:PORT] [--yes] [--no-mdns] [--seconds N]");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if !args.run {
+        return Err("expected the `run` subcommand".into());
+    }
+    Ok(args)
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("mghub_core=warn")),
+        )
+        .init();
+
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut config = NodeConfig::new(&args.dir, &args.name);
+    config.enable_mdns = args.mdns;
+    let node = match Node::start(config).await {
+        Ok(node) => Arc::new(node),
+        Err(e) => {
+            eprintln!("error: could not start node: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let initial = node.state();
+    println!(
+        "SELF id={} name=\"{}\" port={} pin={}",
+        initial.self_id, initial.self_name, initial.listen_port, initial.self_pin
+    );
+
+    // Print state transitions and answer prompts automatically with --yes.
+    let watcher = {
+        let node = node.clone();
+        let yes = args.yes;
+        tokio::spawn(async move {
+            let mut rx = node.subscribe();
+            let mut last = NodeState::default();
+            loop {
+                let state = rx.borrow_and_update().clone();
+                report_changes(&node, &last, &state, yes);
+                last = state;
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    if args.offer {
+        match node.begin_pairing().await {
+            Ok(payload) => println!("PAYLOAD {payload}"),
+            Err(e) => eprintln!("error: cannot start pairing: {e}"),
+        }
+    }
+
+    if let Some(target) = &args.join {
+        let result = if target.starts_with("mghub://") {
+            node.pair_with_payload(target).await
+        } else {
+            node.pair_manual(target).await
+        };
+        if let Err(e) = result {
+            eprintln!("error: cannot join: {e}");
+        }
+    }
+
+    // Run until Ctrl+C or the optional time limit.
+    let deadline = args.seconds.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
+    }
+
+    watcher.abort();
+    node.shutdown().await;
+}
+
+/// Diff two snapshots and print human/script-readable lines for what changed.
+fn report_changes(node: &Node, last: &NodeState, state: &NodeState, yes: bool) {
+    // Pairing interaction.
+    if state.pairing != last.pairing {
+        match &state.pairing {
+            Some(PairingUi::Offer { payload, expires_in }) => {
+                println!("OFFER expires_in={expires_in} payload={payload}");
+            }
+            Some(PairingUi::Incoming {
+                peer_id,
+                peer_name,
+                code,
+            }) => {
+                println!("PROMPT role=host peer=\"{peer_name}\" peer_id={peer_id} code={code}");
+                if yes {
+                    node.confirm_pairing(true);
+                }
+            }
+            Some(PairingUi::Joining {
+                peer_name,
+                code,
+                can_confirm,
+                ..
+            }) => {
+                println!("PROMPT role=joiner peer=\"{peer_name}\" code={code} can_confirm={can_confirm}");
+                if yes && *can_confirm {
+                    node.confirm_pairing(true);
+                }
+            }
+            None => println!("PAIRING none"),
+        }
+    }
+
+    // Trusted devices: report new devices and online/offline transitions.
+    for device in &state.devices {
+        let previous = last.devices.iter().find(|d| d.id == device.id);
+        if previous.is_none() {
+            println!(
+                "DEVICE added id={} name=\"{}\" online={}",
+                device.id, device.name, device.online
+            );
+        } else if previous.map(|d| d.online) != Some(device.online) {
+            println!("DEVICE online={} id={} name=\"{}\"", device.online, device.id, device.name);
+        }
+    }
+    for old in &last.devices {
+        if !state.devices.iter().any(|d| d.id == old.id) {
+            println!("DEVICE removed id={}", old.id);
+        }
+    }
+
+    // Nearby (discovered, unpaired) devices.
+    for peer in &state.nearby {
+        if !last.nearby.iter().any(|d| d.id == peer.id) {
+            println!(
+                "NEARBY id={} name=\"{}\" addr={}:{}",
+                peer.id,
+                peer.name,
+                peer.address.clone().unwrap_or_default(),
+                peer.port
+            );
+        }
+    }
+    for old in &last.nearby {
+        if !state.nearby.iter().any(|d| d.id == old.id) {
+            println!("NEARBY gone id={}", old.id);
+        }
+    }
+
+    if state.notice != last.notice {
+        if let Some(notice) = &state.notice {
+            println!("NOTICE {notice}");
+        }
+    }
+}

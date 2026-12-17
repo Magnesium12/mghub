@@ -1,0 +1,16 @@
+[package]
+name = "mghub-cli"
+description = "Headless mghub peer for testing, scripting and Linux servers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mghub-cli"
+path = "src/main.rs"
+
+[dependencies]
+mghub-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

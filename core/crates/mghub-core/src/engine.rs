@@ -1,0 +1,1635 @@
+//! The node engine.
+//!
+//! A [`Node`] is an actor: one supervisor task owns all mutable state (trust
+//! store, open connections, pairing sessions) and reacts to three event sources:
+//!
+//! * commands from the UI via [`Node`] methods,
+//! * connection events from per-connection TLS pumps (raw, already encrypted
+//!   frames — nothing is trusted until the sender's certificate pin is known),
+//! * discovery events from mDNS.
+//!
+//! Every state change is published as a [`NodeState`] snapshot on a watch
+//! channel that UIs subscribe to.
+//!
+//! Connection lifecycle:
+//! 1. TLS handshake completes; the pump reports `ConnOpened` with the peer pin.
+//! 2. Both sides send `Hello`. A trusted pin (from the trust store) upgrades the
+//!    connection to a control connection once the device id matches.
+//! 3. Unknown pins are only tolerated while this node has an active pairing
+//!    session; they must follow the `PairRequest` -> `PairChallenge` ->
+//!    `PairConfirm` exchange and both users must accept before the peer is
+//!    added to the trust store and the connection is upgraded.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::ClientConfig;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+use crate::discovery::{Discovery, DiscoveryEvent};
+use crate::error::{Error, Result};
+use crate::identity::DeviceIdentity;
+use crate::pairing::{derive_sas, new_nonce, PairingPayload};
+use crate::protocol::{
+    read_message, write_message, Hello, Message, PairChallenge, PairRequest, PROTOCOL_VERSION,
+};
+use crate::state::{DeviceView, NodeState, PairingUi};
+use crate::transport::{self, SecureConnection};
+use crate::trust::{TrustStore, TrustedDevice};
+use crate::util::now_unix;
+
+/// How long a host waits for a joiner after showing its code.
+const PAIRING_WINDOW: Duration = Duration::from_secs(60);
+/// How long a joiner waits for the pairing exchange to finish.
+const JOIN_WINDOW: Duration = Duration::from_secs(90);
+/// TLS handshake timeout for inbound and outbound connections.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Unknown inbound connections must send `Hello` + `PairRequest` within this.
+const INBOUND_UNKNOWN_TTL: Duration = Duration::from_secs(15);
+/// Control connections receive a ping every this many 1-second ticks.
+const PING_INTERVAL_TICKS: u32 = 10;
+/// A trusted peer with no traffic for this long is considered gone.
+const PEER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum spacing between automatic redial attempts to an offline peer.
+const REDIAL_INTERVAL: Duration = Duration::from_secs(3);
+/// User-facing notices disappear after this long.
+const NOTICE_TTL: Duration = Duration::from_secs(8);
+/// Unknown inbound connections tolerated per IP per minute.
+const RATE_LIMIT_MAX: usize = 10;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Connection ids are unique for the lifetime of the process.
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for [`Node::start`].
+#[derive(Clone, Debug)]
+pub struct NodeConfig {
+    /// Directory holding `identity.json`, `trust.json` and future state.
+    pub data_dir: PathBuf,
+    /// Friendly name used when creating a new identity.
+    pub device_name: String,
+    /// Whether to advertise and browse via mDNS.
+    pub enable_mdns: bool,
+}
+
+impl NodeConfig {
+    pub fn new(data_dir: impl Into<PathBuf>, device_name: impl Into<String>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            device_name: device_name.into(),
+            enable_mdns: true,
+        }
+    }
+}
+
+/// Why an outbound connection was opened.
+#[derive(Clone, Debug)]
+enum DialPurpose {
+    /// Reconnect to a device we already trust, expecting a specific device id.
+    Trusted { device_id: String },
+    /// Pairing attempt; `expected_pin`/`payload_nonce` come from a QR payload.
+    Pair {
+        expected_pin: Option<String>,
+        payload_nonce: Option<String>,
+        auto: bool,
+    },
+}
+
+impl DialPurpose {
+    fn trusted_device(&self) -> Option<String> {
+        match self {
+            DialPurpose::Trusted { device_id } => Some(device_id.clone()),
+            DialPurpose::Pair { .. } => None,
+        }
+    }
+}
+
+/// Events delivered to the supervisor.
+enum EngineEvent {
+    ConnOpened {
+        conn_id: u64,
+        pin: String,
+        addr: SocketAddr,
+        inbound: bool,
+        purpose: Option<DialPurpose>,
+        tx: mpsc::UnboundedSender<Message>,
+    },
+    ConnMessage {
+        conn_id: u64,
+        msg: Message,
+    },
+    ConnClosed {
+        conn_id: u64,
+    },
+    DialFailed {
+        device_id: Option<String>,
+        addr: SocketAddr,
+        error: String,
+    },
+    Discovery(DiscoveryEvent),
+}
+
+/// Commands sent by [`Node`] methods to the supervisor.
+enum Command {
+    BeginPairing {
+        reply: oneshot::Sender<Result<String>>,
+    },
+    CancelPairing,
+    ConfirmPairing {
+        accept: bool,
+    },
+    PairWithPayload {
+        payload: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    PairManual {
+        addr: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ForgetDevice {
+        device_id: String,
+    },
+    ClearNotice,
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// What a non-trusted connection is currently doing.
+#[derive(Clone, Debug)]
+enum PendingKind {
+    /// Outbound dial to a trusted device, or inbound from a trusted pin:
+    /// waiting for `Hello` to confirm the device id.
+    AwaitTrustedHello { device_id: String },
+    /// Inbound connection from an unknown key while a pairing session is open.
+    InboundUnknown,
+    /// Host side of pairing: challenge sent, waiting for the joiner's decision.
+    HostPairing {
+        peer_id: String,
+        peer_name: String,
+        code: String,
+        nonce: String,
+        local: Option<bool>,
+        peer: Option<bool>,
+    },
+    /// Joiner side of pairing.
+    JoinPairing {
+        expected_pin: Option<String>,
+        payload_nonce: Option<String>,
+        auto: bool,
+        deadline: Instant,
+        peer_id: Option<String>,
+        peer_name: Option<String>,
+        nonce: Option<String>,
+        code: Option<String>,
+        local: Option<bool>,
+        peer: Option<bool>,
+    },
+}
+
+struct PendingConn {
+    id: u64,
+    tx: mpsc::UnboundedSender<Message>,
+    pin: String,
+    addr: SocketAddr,
+    inbound: bool,
+    created: Instant,
+    last_seen: Instant,
+    hello: Option<Hello>,
+    kind: PendingKind,
+}
+
+struct TrustedConn {
+    conn_id: u64,
+    tx: mpsc::UnboundedSender<Message>,
+    addr: SocketAddr,
+    name: String,
+    last_seen: Instant,
+}
+
+struct DiscoveredPeer {
+    device_id: String,
+    name: String,
+    pin: String,
+    addr: IpAddr,
+    port: u16,
+}
+
+struct HostSession {
+    nonce: String,
+    payload: String,
+    expires_at: Instant,
+}
+
+/// Handle to a running mghub node. Cheap to hold; all methods message the
+/// supervisor task and return immediately (the `async` ones await the
+/// supervisor's acknowledgement).
+pub struct Node {
+    cmd_tx: mpsc::UnboundedSender<Command>,
+    state_rx: watch::Receiver<NodeState>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Node {
+    /// Load identity and trust store from `config.data_dir`, bind a listener
+    /// and start discovery. Returns once the node is ready to accept peers.
+    pub async fn start(config: NodeConfig) -> Result<Self> {
+        std::fs::create_dir_all(&config.data_dir)?;
+
+        let identity = Arc::new(DeviceIdentity::load_or_create(
+            &config.data_dir,
+            &config.device_name,
+        )?);
+        let trust = TrustStore::load(&config.data_dir.join("trust.json"))?;
+
+        let acceptor = TlsAcceptor::from(Arc::new(identity.server_config()?));
+        let client_config = Arc::new(identity.client_config()?);
+
+        let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
+        let listen_port = listener.local_addr()?.port();
+
+        let (state_tx, state_rx) = watch::channel(NodeState {
+            self_id: identity.device_id.clone(),
+            self_name: identity.name.clone(),
+            self_pin: identity.pin.clone(),
+            listen_port,
+            devices: trust
+                .list()
+                .iter()
+                .map(|d| DeviceView {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    pin: d.pin.clone(),
+                    online: false,
+                    address: None,
+                    port: 0,
+                    paired: true,
+                    permissions: d.permissions,
+                })
+                .collect(),
+            nearby: Vec::new(),
+            pairing: None,
+            notice: None,
+        });
+
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
+
+        // Accept loop: handshake every inbound connection and start its pump.
+        {
+            let ev_tx = ev_tx.clone();
+            tokio::spawn(accept_loop(listener, acceptor, ev_tx));
+        }
+
+        // mDNS discovery (optional): forward discovery events into the engine.
+        let discovery = if config.enable_mdns {
+            let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<DiscoveryEvent>();
+            let forward_tx = ev_tx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = disc_rx.recv().await {
+                    if forward_tx.send(EngineEvent::Discovery(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+            Discovery::start(
+                &identity.device_id,
+                &identity.name,
+                &identity.pin,
+                listen_port,
+                disc_tx,
+            )
+        } else {
+            None
+        };
+
+        let supervisor = Supervisor {
+            identity,
+            trust,
+            listen_port,
+            state_tx,
+            ev_tx,
+            client_config,
+            pending: HashMap::new(),
+            trusted: HashMap::new(),
+            discovered: HashMap::new(),
+            host_session: None,
+            active_host_conn: None,
+            active_join_conn: None,
+            notice: None,
+            dial_attempts: HashMap::new(),
+            rate_limit: HashMap::new(),
+            discovery,
+            tick_count: 0,
+        };
+        let handle = tokio::spawn(supervisor.run(cmd_rx, ev_rx));
+
+        Ok(Self {
+            cmd_tx,
+            state_rx,
+            supervisor: Mutex::new(Some(handle)),
+        })
+    }
+
+    /// Latest state snapshot.
+    pub fn state(&self) -> NodeState {
+        self.state_rx.borrow().clone()
+    }
+
+    /// Subscribe to state changes (the initial value is the current state).
+    pub fn subscribe(&self) -> watch::Receiver<NodeState> {
+        self.state_rx.clone()
+    }
+
+    /// Start a pairing session as host. Returns the `mghub://pair?...` URI to
+    /// display as a QR code; the session expires after 60 seconds.
+    pub async fn begin_pairing(&self) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::BeginPairing { reply })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Cancel any host or join pairing interaction in progress.
+    pub fn cancel_pairing(&self) {
+        let _ = self.cmd_tx.send(Command::CancelPairing);
+    }
+
+    /// Answer a pairing prompt: on the host this accepts/rejects the incoming
+    /// request; on the joiner it confirms/rejects the SAS code.
+    pub fn confirm_pairing(&self, accept: bool) {
+        let _ = self.cmd_tx.send(Command::ConfirmPairing { accept });
+    }
+
+    /// Join a host using a scanned or pasted pairing URI.
+    pub async fn pair_with_payload(&self, payload: &str) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::PairWithPayload {
+            payload: payload.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Join a host without a QR code: dial `host:port` and compare the code.
+    pub async fn pair_manual(&self, addr: &str) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::PairManual {
+            addr: addr.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Remove a paired device from the trust store and drop its connection.
+    pub fn forget_device(&self, device_id: &str) {
+        let _ = self.cmd_tx.send(Command::ForgetDevice {
+            device_id: device_id.to_string(),
+        });
+    }
+
+    /// Dismiss the current notice.
+    pub fn clear_notice(&self) {
+        let _ = self.cmd_tx.send(Command::ClearNotice);
+    }
+
+    /// Stop the node: closes all connections and shuts discovery down.
+    /// Idempotent; further calls after the first do nothing.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.cmd_tx.send(Command::Shutdown { reply }).is_ok() {
+            let _ = rx.await;
+        }
+        if let Some(handle) = self.supervisor.lock().await.take() {
+            let _ = handle.await;
+        }
+    }
+
+    fn send(&self, cmd: Command) -> Result<()> {
+        self.cmd_tx.send(cmd).map_err(|_| stopped())
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // If the handle is dropped without shutdown, abort the supervisor.
+        if let Ok(mut guard) = self.supervisor.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+fn stopped() -> Error {
+    Error::Internal("node stopped".into())
+}
+
+// ---------------------------------------------------------------------------
+// Connection pumps
+// ---------------------------------------------------------------------------
+
+/// Spawn the read/write pump for a freshly handshaken connection and report it
+/// to the supervisor. The returned sender is how the supervisor writes to it;
+/// dropping all senders closes the connection.
+fn spawn_connection(
+    conn: SecureConnection,
+    inbound: bool,
+    purpose: Option<DialPurpose>,
+    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+) -> mpsc::UnboundedSender<Message> {
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let task_tx = tx.clone();
+    let addr = conn.remote_addr;
+    let pin = conn.peer_pin.clone();
+
+    tokio::spawn(async move {
+        // Report the connection first so the supervisor always sees ConnOpened
+        // before anything the pump reads (both come from this task, in order).
+        let opened = EngineEvent::ConnOpened {
+            conn_id,
+            pin,
+            addr,
+            inbound,
+            purpose,
+            tx: task_tx,
+        };
+        if ev_tx.send(opened).is_err() {
+            return;
+        }
+
+        let (mut reader, mut writer) = tokio::io::split(conn);
+        loop {
+            tokio::select! {
+                outgoing = rx.recv() => match outgoing {
+                    Some(msg) => {
+                        if write_message(&mut writer, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    // All senders dropped: supervisor closed this connection.
+                    None => break,
+                },
+                incoming = read_message(&mut reader) => match incoming {
+                    Ok(msg) => {
+                        if ev_tx.send(EngineEvent::ConnMessage { conn_id, msg }).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+            }
+        }
+        let _ = ev_tx.send(EngineEvent::ConnClosed { conn_id });
+    });
+
+    tx
+}
+
+/// Accept inbound TCP connections forever, running the TLS handshake for each.
+async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, ev_tx: mpsc::UnboundedSender<EngineEvent>) {
+    loop {
+        let (tcp, addr) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Typically EMFILE/ENFILE; back off briefly instead of spinning.
+                tracing::warn!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let acceptor = acceptor.clone();
+        let ev_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            match timeout(HANDSHAKE_TIMEOUT, transport::accept(&acceptor, tcp)).await {
+                Ok(Ok(conn)) => {
+                    let _tx = spawn_connection(conn, true, None, ev_tx);
+                }
+                Ok(Err(e)) => tracing::debug!("inbound handshake from {addr} failed: {e}"),
+                Err(_) => tracing::debug!("inbound handshake from {addr} timed out"),
+            }
+        });
+    }
+}
+
+/// Dial a peer in the background. `reply` (if any) is resolved as soon as the
+/// TLS connection is up, or with the dial error.
+fn spawn_dial(
+    client_config: Arc<ClientConfig>,
+    addr: SocketAddr,
+    purpose: DialPurpose,
+    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    reply: Option<oneshot::Sender<Result<()>>>,
+) {
+    tokio::spawn(async move {
+        let outcome = match timeout(HANDSHAKE_TIMEOUT, transport::connect(&client_config, addr)).await {
+            Ok(Ok(conn)) => {
+                let _tx = spawn_connection(conn, false, Some(purpose), ev_tx);
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(()));
+                }
+                return;
+            }
+            Ok(Err(e)) => e,
+            Err(_) => Error::Timeout,
+        };
+        tracing::debug!("dial to {addr} failed: {outcome}");
+        let _ = ev_tx.send(EngineEvent::DialFailed {
+            device_id: purpose.trusted_device(),
+            addr,
+            error: outcome.to_string(),
+        });
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(outcome));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor
+// ---------------------------------------------------------------------------
+
+struct Supervisor {
+    identity: Arc<DeviceIdentity>,
+    trust: TrustStore,
+    listen_port: u16,
+    state_tx: watch::Sender<NodeState>,
+    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    client_config: Arc<ClientConfig>,
+    /// Connections that are not trusted (yet), keyed by connection id.
+    pending: HashMap<u64, PendingConn>,
+    /// Authenticated control connections, keyed by peer device id.
+    trusted: HashMap<String, TrustedConn>,
+    /// Devices currently announced over mDNS, keyed by device id.
+    discovered: HashMap<String, DiscoveredPeer>,
+    host_session: Option<HostSession>,
+    active_host_conn: Option<u64>,
+    active_join_conn: Option<u64>,
+    notice: Option<(String, Instant)>,
+    /// Last automatic dial time per device id (throttles redials).
+    dial_attempts: HashMap<String, Instant>,
+    /// Recent unknown inbound connections per IP (pairing brute-force guard).
+    rate_limit: HashMap<IpAddr, Vec<Instant>>,
+    discovery: Option<Discovery>,
+    tick_count: u32,
+}
+
+impl Supervisor {
+    async fn run(
+        mut self,
+        mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+        mut ev_rx: mpsc::UnboundedReceiver<EngineEvent>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(Command::Shutdown { reply }) => {
+                        let _ = reply.send(());
+                        break;
+                    }
+                    Some(cmd) => self.handle_command(cmd).await,
+                    None => break,
+                },
+                ev = ev_rx.recv() => match ev {
+                    Some(ev) => self.handle_event(ev),
+                    None => break,
+                },
+                _ = tick.tick() => self.on_tick(),
+            }
+        }
+
+        // Dropping the writer senders closes every connection; dropping the
+        // Discovery guard shuts the mDNS daemon down.
+        self.pending.clear();
+        self.trusted.clear();
+        self.discovery.take();
+    }
+
+    // ----- state publishing ------------------------------------------------
+
+    fn build_state(&self) -> NodeState {
+        let devices = self
+            .trust
+            .list()
+            .iter()
+            .map(|d| {
+                let conn = self.trusted.get(&d.id);
+                let discovered = self.discovered.get(&d.id);
+                DeviceView {
+                    id: d.id.clone(),
+                    name: conn.map(|c| c.name.clone()).unwrap_or_else(|| d.name.clone()),
+                    pin: d.pin.clone(),
+                    online: conn.is_some(),
+                    address: conn
+                        .map(|c| c.addr.ip().to_string())
+                        .or_else(|| discovered.map(|p| p.addr.to_string())),
+                    port: discovered.map(|p| p.port).unwrap_or(0),
+                    paired: true,
+                    permissions: d.permissions,
+                }
+            })
+            .collect();
+
+        let mut nearby: Vec<DeviceView> = self
+            .discovered
+            .values()
+            .filter(|p| self.trust.get_by_id(&p.device_id).is_none())
+            .map(|p| DeviceView {
+                id: p.device_id.clone(),
+                name: p.name.clone(),
+                pin: p.pin.clone(),
+                online: true,
+                address: Some(p.addr.to_string()),
+                port: p.port,
+                paired: false,
+                permissions: 0,
+            })
+            .collect();
+        nearby.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        NodeState {
+            self_id: self.identity.device_id.clone(),
+            self_name: self.identity.name.clone(),
+            self_pin: self.identity.pin.clone(),
+            listen_port: self.listen_port,
+            devices,
+            nearby,
+            pairing: self.pairing_ui(),
+            notice: self.notice.as_ref().map(|(msg, _)| msg.clone()),
+        }
+    }
+
+    /// Pairing UI is derived entirely from live session/pending state.
+    fn pairing_ui(&self) -> Option<PairingUi> {
+        if let Some(session) = &self.host_session {
+            if let Some(conn) = self.active_host_conn.and_then(|id| self.pending.get(&id)) {
+                if let PendingKind::HostPairing {
+                    peer_id,
+                    peer_name,
+                    code,
+                    ..
+                } = &conn.kind
+                {
+                    return Some(PairingUi::Incoming {
+                        peer_id: peer_id.clone(),
+                        peer_name: peer_name.clone(),
+                        code: code.clone(),
+                    });
+                }
+            }
+            let remaining = session
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs() as u32;
+            return Some(PairingUi::Offer {
+                payload: session.payload.clone(),
+                expires_in: remaining,
+            });
+        }
+
+        if let Some(conn) = self.active_join_conn.and_then(|id| self.pending.get(&id)) {
+            if let PendingKind::JoinPairing {
+                peer_id: Some(peer_id),
+                peer_name: Some(peer_name),
+                code: Some(code),
+                local,
+                ..
+            } = &conn.kind
+            {
+                return Some(PairingUi::Joining {
+                    peer_id: peer_id.clone(),
+                    peer_name: peer_name.clone(),
+                    code: code.clone(),
+                    can_confirm: local.is_none(),
+                });
+            }
+        }
+        None
+    }
+
+    fn publish(&self) {
+        let _ = self.state_tx.send(self.build_state());
+    }
+
+    /// Set a transient user-facing notice and publish.
+    fn warn(&mut self, message: impl Into<String>) {
+        self.notice = Some((message.into(), Instant::now() + NOTICE_TTL));
+        self.publish();
+    }
+
+    // ----- commands --------------------------------------------------------
+
+    async fn handle_command(&mut self, cmd: Command) {
+        match cmd {
+            Command::BeginPairing { reply } => {
+                // A new session replaces any pairing interaction in progress.
+                self.abort_pairing();
+                let session = self.new_host_session();
+                let uri = session.payload.clone();
+                self.host_session = Some(session);
+                let _ = reply.send(Ok(uri));
+                self.publish();
+            }
+            Command::CancelPairing => {
+                self.abort_pairing();
+                self.notice = None;
+                self.publish();
+            }
+            Command::ConfirmPairing { accept } => self.confirm_pairing(accept),
+            Command::PairWithPayload { payload, reply } => {
+                let result = self.start_pair_with_payload(&payload);
+                let _ = reply.send(result);
+            }
+            Command::PairManual { addr, reply } => {
+                let result = self.start_pair_manual(&addr).await;
+                let _ = reply.send(result);
+            }
+            Command::ForgetDevice { device_id } => {
+                if let Err(e) = self.trust.remove(&device_id) {
+                    self.warn(format!("Could not update trust store: {e}"));
+                    return;
+                }
+                // Dropping the sender closes the control connection.
+                self.trusted.remove(&device_id);
+                self.publish();
+            }
+            Command::ClearNotice => {
+                self.notice = None;
+                self.publish();
+            }
+            Command::Shutdown { .. } => {}
+        }
+    }
+
+    fn new_host_session(&self) -> HostSession {
+        let nonce = new_nonce();
+        let payload = PairingPayload {
+            device_id: self.identity.device_id.clone(),
+            pin: self.identity.pin.clone(),
+            nonce: nonce.clone(),
+            host: best_local_ipv4().map(|ip| ip.to_string()),
+            port: self.listen_port,
+            name: self.identity.name.clone(),
+        };
+        HostSession {
+            nonce,
+            payload: payload.to_uri(),
+            expires_at: Instant::now() + PAIRING_WINDOW,
+        }
+    }
+
+    /// Cancel any pairing session / pending pairing connections.
+    fn abort_pairing(&mut self) {
+        self.host_session = None;
+        self.close_host_pending();
+        if let Some(id) = self.active_join_conn.take() {
+            self.pending.remove(&id);
+        }
+    }
+
+    /// Close pending connections that belong to the host side of pairing.
+    fn close_host_pending(&mut self) {
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, c)| {
+                matches!(
+                    c.kind,
+                    PendingKind::HostPairing { .. } | PendingKind::InboundUnknown
+                )
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.pending.remove(&id);
+        }
+        self.active_host_conn = None;
+    }
+
+    fn start_pair_with_payload(&mut self, payload_uri: &str) -> Result<()> {
+        let payload = PairingPayload::parse(payload_uri)?;
+        if payload.device_id == self.identity.device_id || payload.pin == self.identity.pin {
+            return Err(Error::InvalidInput("cannot pair a device with itself".into()));
+        }
+        // The QR normally carries the address; if it does not, fall back to
+        // a matching device seen over mDNS.
+        let target = match &payload.host {
+            Some(host) => (host.clone(), payload.port),
+            None => self
+                .discovered
+                .values()
+                .find(|p| p.device_id == payload.device_id && p.pin == payload.pin)
+                .map(|p| (p.addr.to_string(), p.port))
+                .ok_or_else(|| {
+                    Error::InvalidInput(
+                        "pairing code has no address; enter the device's host:port manually".into(),
+                    )
+                })?,
+        };
+        let addr = resolve_addr(&target.0, target.1)?;
+        self.abort_pairing();
+        self.notice = None;
+        spawn_dial(
+            self.client_config.clone(),
+            addr,
+            DialPurpose::Pair {
+                expected_pin: Some(payload.pin),
+                payload_nonce: Some(payload.nonce),
+                auto: true,
+            },
+            self.ev_tx.clone(),
+            None,
+        );
+        self.publish();
+        Ok(())
+    }
+
+    async fn start_pair_manual(&mut self, addr_text: &str) -> Result<()> {
+        // Accept "host:port" and "[v6]:port". lookup_host rejects a missing port.
+        let addr = timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host(addr_text.trim()),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| Error::InvalidInput(format!("invalid address {addr_text:?}: {e}")))?
+        .next()
+        .ok_or_else(|| Error::InvalidInput(format!("cannot resolve {addr_text:?}")))?;
+
+        self.abort_pairing();
+        self.notice = None;
+        spawn_dial(
+            self.client_config.clone(),
+            addr,
+            DialPurpose::Pair {
+                expected_pin: None,
+                payload_nonce: None,
+                auto: false,
+            },
+            self.ev_tx.clone(),
+            None,
+        );
+        self.publish();
+        Ok(())
+    }
+
+    /// The user answered a pairing prompt (host accept/reject, or joiner code confirm).
+    fn confirm_pairing(&mut self, accept: bool) {
+        // Host side: decide on the incoming request.
+        if let Some(conn_id) = self.active_host_conn {
+            let Some(mut conn) = self.pending.remove(&conn_id) else {
+                return;
+            };
+            let PendingKind::HostPairing {
+                peer_id,
+                peer_name,
+                code,
+                nonce,
+                peer,
+                ..
+            } = conn.kind.clone()
+            else {
+                return;
+            };
+
+            if !accept {
+                self.active_host_conn = None;
+                self.host_session = None;
+                self.close_host_pending();
+                let _ = conn.tx.send(Message::PairConfirm { accepted: false });
+                // `conn` (and its sender) is dropped here, closing the connection.
+                self.warn("Pairing request declined");
+                return;
+            }
+
+            let _ = conn.tx.send(Message::PairConfirm { accepted: true });
+            if peer == Some(true) {
+                self.finish_pairing(conn, peer_id, peer_name);
+            } else {
+                // Wait for the joiner's own confirmation.
+                conn.kind = PendingKind::HostPairing {
+                    peer_id,
+                    peer_name,
+                    code,
+                    nonce,
+                    local: Some(true),
+                    peer,
+                };
+                self.pending.insert(conn_id, conn);
+                self.publish();
+            }
+            return;
+        }
+
+        // Joiner side: confirm the SAS comparison.
+        if let Some(conn_id) = self.active_join_conn {
+            let Some(mut conn) = self.pending.remove(&conn_id) else {
+                return;
+            };
+            let PendingKind::JoinPairing {
+                expected_pin,
+                payload_nonce,
+                auto,
+                deadline,
+                peer_id,
+                peer_name,
+                nonce,
+                code,
+                peer,
+                ..
+            } = conn.kind.clone()
+            else {
+                return;
+            };
+            let Some(code) = code else { return };
+
+            if !accept {
+                self.active_join_conn = None;
+                let _ = conn.tx.send(Message::PairConfirm { accepted: false });
+                self.warn("Pairing cancelled");
+                return;
+            }
+
+            let _ = conn.tx.send(Message::PairConfirm { accepted: true });
+            if peer == Some(true) {
+                if let (Some(peer_id), Some(peer_name)) = (peer_id, peer_name) {
+                    self.finish_pairing(conn, peer_id, peer_name);
+                }
+            } else {
+                conn.kind = PendingKind::JoinPairing {
+                    expected_pin,
+                    payload_nonce,
+                    auto,
+                    deadline,
+                    peer_id,
+                    peer_name,
+                    nonce,
+                    code: Some(code),
+                    local: Some(true),
+                    peer,
+                };
+                self.pending.insert(conn_id, conn);
+                self.publish();
+            }
+        }
+    }
+
+    // ----- engine events ---------------------------------------------------
+
+    fn handle_event(&mut self, ev: EngineEvent) {
+        match ev {
+            EngineEvent::ConnOpened {
+                conn_id,
+                pin,
+                addr,
+                inbound,
+                purpose,
+                tx,
+            } => self.on_conn_opened(conn_id, pin, addr, inbound, purpose, tx),
+            EngineEvent::ConnMessage { conn_id, msg } => self.on_conn_message(conn_id, msg),
+            EngineEvent::ConnClosed { conn_id } => self.on_conn_closed(conn_id),
+            EngineEvent::DialFailed { device_id, addr, error } => {
+                tracing::debug!(
+                    "dial failed (device={:?}, addr={addr}): {error}",
+                    device_id
+                );
+            }
+            EngineEvent::Discovery(ev) => self.on_discovery(ev),
+        }
+    }
+
+    fn on_conn_opened(
+        &mut self,
+        conn_id: u64,
+        pin: String,
+        addr: SocketAddr,
+        inbound: bool,
+        purpose: Option<DialPurpose>,
+        tx: mpsc::UnboundedSender<Message>,
+    ) {
+        let trusted_record = self.trust.get_by_pin(&pin).cloned();
+
+        // Throttle connections from unknown keys per IP.
+        if trusted_record.is_none() {
+            let now = Instant::now();
+            let attempts = self.rate_limit.entry(addr.ip()).or_default();
+            attempts.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
+            if attempts.len() >= RATE_LIMIT_MAX {
+                tracing::debug!("rate limit exceeded for {}", addr.ip());
+                return; // dropping `tx` closes the connection
+            }
+            attempts.push(now);
+        }
+
+        let kind = if inbound {
+            match &trusted_record {
+                Some(record) => PendingKind::AwaitTrustedHello {
+                    device_id: record.id.clone(),
+                },
+                None => {
+                    // Strangers are only welcome while we are actually pairing.
+                    if self.host_session.is_none() {
+                        return;
+                    }
+                    PendingKind::InboundUnknown
+                }
+            }
+        } else {
+            match purpose {
+                Some(DialPurpose::Trusted { device_id }) => {
+                    PendingKind::AwaitTrustedHello { device_id }
+                }
+                Some(DialPurpose::Pair {
+                    expected_pin,
+                    payload_nonce,
+                    auto,
+                }) => {
+                    self.active_join_conn = Some(conn_id);
+                    PendingKind::JoinPairing {
+                        expected_pin,
+                        payload_nonce,
+                        auto,
+                        deadline: Instant::now() + JOIN_WINDOW,
+                        peer_id: None,
+                        peer_name: None,
+                        nonce: None,
+                        code: None,
+                        local: None,
+                        peer: None,
+                    }
+                }
+                None => return,
+            }
+        };
+
+        // Every connection starts with our Hello.
+        let hello = Message::Hello(Hello {
+            device_id: self.identity.device_id.clone(),
+            name: self.identity.name.clone(),
+            proto: PROTOCOL_VERSION,
+            listen_port: self.listen_port,
+            capabilities: 0,
+        });
+        let _ = tx.send(hello);
+
+        tracing::debug!("conn {conn_id} opened from {addr} (inbound={inbound})");
+        let is_join = matches!(&kind, PendingKind::JoinPairing { .. });
+        let now = Instant::now();
+        self.pending.insert(
+            conn_id,
+            PendingConn {
+                id: conn_id,
+                tx: tx.clone(),
+                pin: pin.clone(),
+                addr,
+                inbound,
+                created: now,
+                last_seen: now,
+                hello: None,
+                kind,
+            },
+        );
+
+        if is_join {
+            let _ = tx.send(Message::PairRequest(PairRequest {
+                device_id: self.identity.device_id.clone(),
+                name: self.identity.name.clone(),
+            }));
+        }
+        self.publish();
+    }
+
+    fn on_conn_message(&mut self, conn_id: u64, msg: Message) {
+        // Already-trusted control connection?
+        if let Some(conn) = self.trusted.values_mut().find(|c| c.conn_id == conn_id) {
+            conn.last_seen = Instant::now();
+            match msg {
+                Message::Ping(value) => {
+                    let _ = conn.tx.send(Message::Pong(value));
+                }
+                Message::Pong(_) | Message::Hello(_) => {}
+                // Feature messages arrive in later milestones.
+                _ => {}
+            }
+            return;
+        }
+
+        let Some(mut conn) = self.pending.remove(&conn_id) else {
+            return;
+        };
+        tracing::debug!("conn {conn_id} message: {msg:?}");
+        conn.last_seen = Instant::now();
+        if let Some(conn) = self.handle_pending_message(conn, msg) {
+            self.pending.insert(conn_id, conn);
+        }
+        // Publish only after the connection is back in (or gone from) the map:
+        // pairing UI and online flags are derived from it, so publishing inside
+        // the handler would show stale state.
+        self.publish();
+    }
+
+    /// Process one message on a non-trusted connection.
+    /// Returns `Some(conn)` to keep it pending, `None` if it was promoted or closed.
+    fn handle_pending_message(&mut self, mut conn: PendingConn, msg: Message) -> Option<PendingConn> {
+        // Hello is expected first on every connection, in every pending state.
+        if let Message::Hello(hello) = &msg {
+            if hello.proto > PROTOCOL_VERSION || hello.device_id == self.identity.device_id {
+                return None;
+            }
+            if conn.hello.is_none() {
+                conn.hello = Some(hello.clone());
+            }
+            if let PendingKind::AwaitTrustedHello { device_id } = &conn.kind {
+                // The pinned key must belong to the device id stored with it.
+                if *device_id != hello.device_id {
+                    tracing::debug!("conn {}: hello device id mismatch", conn.id);
+                    return None;
+                }
+                let peer_id = hello.device_id.clone();
+                let peer_name = hello.name.clone();
+                let (id, pin, addr, inbound) = (conn.id, conn.pin.clone(), conn.addr, conn.inbound);
+                self.promote(id, &pin, addr, conn.tx, inbound, &peer_id, &peer_name);
+                return None;
+            }
+            return Some(conn);
+        }
+
+        match conn.kind.clone() {
+            PendingKind::AwaitTrustedHello { .. } => None, // must greet first
+            PendingKind::InboundUnknown => self.handle_inbound_unknown(conn, msg),
+            PendingKind::HostPairing {
+                peer_id,
+                peer_name,
+                code,
+                nonce,
+                local,
+                peer: _,
+            } => match msg {
+                Message::PairConfirm { accepted } => {
+                    if !accepted {
+                        let _ = conn.tx.send(Message::PairConfirm { accepted: false });
+                        self.active_host_conn = None;
+                        self.host_session = None;
+                        self.close_host_pending();
+                        self.warn("Pairing was declined by the other device");
+                        return None;
+                    }
+                    if local == Some(true) {
+                        self.finish_pairing(conn, peer_id, peer_name);
+                    } else {
+                        conn.kind = PendingKind::HostPairing {
+                            peer_id,
+                            peer_name,
+                            code,
+                            nonce,
+                            local,
+                            peer: Some(true),
+                        };
+                        return Some(conn);
+                    }
+                    None
+                }
+                _ => Some(conn),
+            },
+            PendingKind::JoinPairing {
+                expected_pin,
+                payload_nonce,
+                auto,
+                deadline,
+                peer_id,
+                peer_name,
+                nonce,
+                code,
+                local,
+                peer,
+            } => match msg {
+                Message::PairChallenge(challenge) => {
+                    if peer_id.is_some() {
+                        return Some(conn); // ignore duplicate challenges
+                    }
+                    if challenge.device_id == self.identity.device_id {
+                        return None;
+                    }
+                    // A QR payload pins the host's key and nonce: verify both.
+                    if let Some(expected) = &expected_pin {
+                        if &conn.pin != expected {
+                            self.warn("Pairing failed: that device does not match the QR code");
+                            return None;
+                        }
+                    }
+                    if let Some(expected) = &payload_nonce {
+                        if &challenge.nonce != expected {
+                            self.warn("Pairing failed: pairing session mismatch");
+                            return None;
+                        }
+                    }
+                    let Ok(derived) = derive_sas(&challenge.nonce, &self.identity.pin, &conn.pin)
+                    else {
+                        return None;
+                    };
+                    // Scanning the QR already proves the host's identity, so a QR
+                    // join confirms automatically; manual joins ask the user.
+                    let local = if auto {
+                        let _ = conn.tx.send(Message::PairConfirm { accepted: true });
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    conn.kind = PendingKind::JoinPairing {
+                        expected_pin,
+                        payload_nonce,
+                        auto,
+                        deadline,
+                        peer_id: Some(challenge.device_id),
+                        peer_name: Some(challenge.name),
+                        nonce: Some(challenge.nonce),
+                        code: Some(derived),
+                        local,
+                        peer,
+                    };
+                    Some(conn)
+                }
+                Message::PairConfirm { accepted } => {
+                    let Some(pid) = peer_id.clone() else {
+                        return None;
+                    };
+                    if !accepted {
+                        self.active_join_conn = None;
+                        self.warn("Pairing was declined by the other device");
+                        return None;
+                    }
+                    if local == Some(true) {
+                        let pname = peer_name.unwrap_or_else(|| "Device".into());
+                        self.finish_pairing(conn, pid, pname);
+                        None
+                    } else {
+                        conn.kind = PendingKind::JoinPairing {
+                            expected_pin,
+                            payload_nonce,
+                            auto,
+                            deadline,
+                            peer_id,
+                            peer_name,
+                            nonce,
+                            code,
+                            local,
+                            peer: Some(true),
+                        };
+                        Some(conn)
+                    }
+                }
+                _ => Some(conn),
+            },
+        }
+    }
+
+    /// Messages from an unknown inbound peer while a host pairing session is open.
+    fn handle_inbound_unknown(&mut self, mut conn: PendingConn, msg: Message) -> Option<PendingConn> {
+        let Message::PairRequest(request) = msg else {
+            tracing::debug!("conn {}: ignoring message before PairRequest", conn.id);
+            return Some(conn);
+        };
+        tracing::debug!(
+            "conn {}: PairRequest from {} (hello_seen={})",
+            conn.id,
+            request.name,
+            conn.hello.is_some()
+        );
+        // The request must come after Hello and match it.
+        let Some(hello) = &conn.hello else {
+            return None;
+        };
+        if request.device_id != hello.device_id {
+            return None;
+        }
+        let Some(session) = &self.host_session else {
+            return None;
+        };
+        if Instant::now() >= session.expires_at {
+            return None;
+        }
+        let Ok(code) = derive_sas(&session.nonce, &self.identity.pin, &conn.pin) else {
+            return None;
+        };
+
+        let nonce = session.nonce.clone();
+        let peer_id = request.device_id;
+        let peer_name = hello.name.clone();
+        conn.kind = PendingKind::HostPairing {
+            peer_id,
+            peer_name,
+            code,
+            nonce: nonce.clone(),
+            local: None,
+            peer: None,
+        };
+        self.active_host_conn = Some(conn.id);
+        let _ = conn.tx.send(Message::PairChallenge(PairChallenge {
+            device_id: self.identity.device_id.clone(),
+            name: self.identity.name.clone(),
+            nonce,
+        }));
+        Some(conn)
+    }
+
+    fn on_conn_closed(&mut self, conn_id: u64) {
+        tracing::debug!("conn {conn_id} closed");
+        let mut dirty = false;
+
+        if let Some(conn) = self.pending.remove(&conn_id) {
+            dirty = true;
+            if self.active_host_conn == Some(conn_id) {
+                // The joiner went away before finishing.
+                self.active_host_conn = None;
+            }
+            if self.active_join_conn == Some(conn_id) {
+                self.active_join_conn = None;
+                if matches!(conn.kind, PendingKind::JoinPairing { local: Some(true), .. } | PendingKind::JoinPairing { code: Some(_), .. })
+                    && self.notice.is_none()
+                {
+                    self.notice = Some(("Pairing did not complete".into(), Instant::now() + NOTICE_TTL));
+                }
+            }
+        }
+
+        if let Some(peer_id) = self
+            .trusted
+            .iter()
+            .find(|(_, c)| c.conn_id == conn_id)
+            .map(|(id, _)| id.clone())
+        {
+            self.trusted.remove(&peer_id);
+            dirty = true;
+        }
+
+        if dirty {
+            self.publish();
+        }
+    }
+
+    fn on_discovery(&mut self, ev: DiscoveryEvent) {
+        match ev {
+            DiscoveryEvent::Resolved {
+                device_id,
+                name,
+                pin,
+                addr,
+                port,
+            } => {
+                if device_id == self.identity.device_id {
+                    return;
+                }
+                self.discovered.insert(
+                    device_id.clone(),
+                    DiscoveredPeer {
+                        device_id: device_id.clone(),
+                        name,
+                        pin,
+                        addr,
+                        port,
+                    },
+                );
+                self.publish();
+
+                // Automatically reconnect to paired devices we can see.
+                if self.trust.get_by_id(&device_id).is_some()
+                    && !self.trusted.contains_key(&device_id)
+                {
+                    self.maybe_dial_trusted(&device_id, addr, port);
+                }
+            }
+            DiscoveryEvent::Removed { device_id } => {
+                self.discovered.remove(&device_id);
+                self.publish();
+            }
+        }
+    }
+
+    /// Redial a trusted device unless we tried very recently.
+    fn maybe_dial_trusted(&mut self, device_id: &str, addr: IpAddr, port: u16) {
+        let now = Instant::now();
+        if let Some(last) = self.dial_attempts.get(device_id) {
+            if now.duration_since(*last) < REDIAL_INTERVAL {
+                return;
+            }
+        }
+        self.dial_attempts.insert(device_id.to_string(), now);
+        spawn_dial(
+            self.client_config.clone(),
+            SocketAddr::new(addr, port),
+            DialPurpose::Trusted {
+                device_id: device_id.to_string(),
+            },
+            self.ev_tx.clone(),
+            None,
+        );
+    }
+
+    // ----- pairing completion / trust --------------------------------------
+
+    /// Both sides accepted: persist the peer and upgrade the connection.
+    fn finish_pairing(&mut self, conn: PendingConn, peer_id: String, peer_name: String) {
+        let record = TrustedDevice::new(peer_id.clone(), peer_name.clone(), conn.pin.clone());
+        if let Err(e) = self.trust.insert(record) {
+            self.warn(format!("Could not save paired device: {e}"));
+            return;
+        }
+        self.host_session = None;
+        self.active_host_conn = None;
+        self.active_join_conn = None;
+        self.notice = None;
+        let (id, pin, addr, inbound) = (conn.id, conn.pin.clone(), conn.addr, conn.inbound);
+        self.promote(id, &pin, addr, conn.tx, inbound, &peer_id, &peer_name);
+        self.publish();
+    }
+
+    /// Install a connection as the trusted control connection for `peer_id`.
+    ///
+    /// Two devices may dial each other at the same time; both sides resolve the
+    /// duplicate with the same rule: the connection dialed by the device with
+    /// the lexicographically smaller device id wins.
+    fn promote(
+        &mut self,
+        conn_id: u64,
+        _pin: &str,
+        addr: SocketAddr,
+        tx: mpsc::UnboundedSender<Message>,
+        inbound: bool,
+        peer_id: &str,
+        peer_name: &str,
+    ) {
+        if let Some(existing) = self.trusted.get(peer_id) {
+            if existing.conn_id == conn_id {
+                return;
+            }
+            let keep_new = if inbound {
+                peer_id < self.identity.device_id.as_str()
+            } else {
+                self.identity.device_id.as_str() < peer_id
+            };
+            if !keep_new {
+                return; // dropping `tx` closes the duplicate
+            }
+        }
+        let old = self.trusted.insert(
+            peer_id.to_string(),
+            TrustedConn {
+                conn_id,
+                tx,
+                addr,
+                name: peer_name.to_string(),
+                last_seen: Instant::now(),
+            },
+        );
+        drop(old); // closes the connection it replaced, if any
+        self.dial_attempts.remove(peer_id);
+    }
+
+    // ----- periodic maintenance --------------------------------------------
+
+    fn on_tick(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+        let now = Instant::now();
+        let mut dirty = false;
+
+        // Host pairing window closes once the countdown reaches zero; while
+        // it is open, republish every tick so UIs can show the countdown.
+        if let Some(session) = &self.host_session {
+            if now >= session.expires_at {
+                self.host_session = None;
+                self.close_host_pending();
+                dirty = true;
+            } else {
+                dirty = true;
+            }
+        }
+
+        // Expire abandoned pending connections.
+        let expired: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, c)| match &c.kind {
+                PendingKind::JoinPairing { deadline, .. } => now >= *deadline,
+                PendingKind::InboundUnknown => now.duration_since(c.created) > INBOUND_UNKNOWN_TTL,
+                PendingKind::AwaitTrustedHello { .. } => {
+                    now.duration_since(c.created) > HANDSHAKE_TIMEOUT
+                }
+                PendingKind::HostPairing { .. } => false,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            let was_join = self
+                .pending
+                .get(&id)
+                .map(|c| matches!(c.kind, PendingKind::JoinPairing { .. }))
+                .unwrap_or(false);
+            self.pending.remove(&id);
+            if self.active_join_conn == Some(id) {
+                self.active_join_conn = None;
+                if was_join {
+                    self.notice = Some(("Pairing timed out".into(), now + NOTICE_TTL));
+                }
+            }
+            if self.active_host_conn == Some(id) {
+                self.active_host_conn = None;
+            }
+            dirty = true;
+        }
+
+        // Heartbeat and dead-peer detection.
+        if self.tick_count % PING_INTERVAL_TICKS == 0 {
+            let stamp = now_unix() * 1000;
+            for conn in self.trusted.values() {
+                let _ = conn.tx.send(Message::Ping(stamp));
+            }
+        }
+        let stale: Vec<String> = self
+            .trusted
+            .iter()
+            .filter(|(_, c)| now.duration_since(c.last_seen) > PEER_TIMEOUT)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for peer_id in stale {
+            self.trusted.remove(&peer_id);
+            dirty = true;
+        }
+
+        // Reconnect paired devices that are offline and visible on the LAN.
+        let candidates: Vec<(String, IpAddr, u16)> = self
+            .trust
+            .list()
+            .iter()
+            .filter(|d| !self.trusted.contains_key(&d.id))
+            .filter_map(|d| {
+                let peer = self.discovered.get(&d.id)?;
+                Some((d.id.clone(), peer.addr, peer.port))
+            })
+            .collect();
+        for (id, ip, port) in candidates {
+            self.maybe_dial_trusted(&id, ip, port);
+        }
+
+        // Forget stale rate-limit history.
+        self.rate_limit.retain(|_, attempts| {
+            attempts.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
+            !attempts.is_empty()
+        });
+
+        // Notices fade out.
+        if let Some((_, until)) = &self.notice {
+            if now >= *until {
+                self.notice = None;
+                dirty = true;
+            }
+        }
+
+        if dirty {
+            self.publish();
+        }
+    }
+}
+
+/// Resolve `host` + `port` to a socket address (IPv4/IPv6 literal or hostname).
+fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| Error::InvalidInput(format!("cannot resolve {host}:{port}: {e}")))?;
+    addrs
+        .next()
+        .ok_or_else(|| Error::InvalidInput(format!("cannot resolve {host}:{port}")))
+}
+
+/// Best guess of this machine's LAN IPv4 address, used in pairing payloads.
+fn best_local_ipv4() -> Option<IpAddr> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    let mut fallback = None;
+    for iface in interfaces {
+        let IpAddr::V4(ip) = iface.ip() else { continue };
+        if ip.is_loopback() || ip.is_link_local() {
+            continue;
+        }
+        let octets = ip.octets();
+        let is_private = octets[0] == 10
+            || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+            || (octets[0] == 192 && octets[1] == 168);
+        if is_private {
+            return Some(IpAddr::V4(ip));
+        }
+        fallback.get_or_insert(IpAddr::V4(ip));
+    }
+    fallback
+}

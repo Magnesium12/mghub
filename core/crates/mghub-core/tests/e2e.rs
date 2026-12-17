@@ -1,0 +1,205 @@
+//! End-to-end tests over real TLS connections on loopback (mDNS disabled).
+
+use std::time::Duration;
+
+use mghub_core::state::PairingUi;
+use mghub_core::{Node, NodeConfig, NodeState};
+use tokio::sync::watch;
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mghub-e2e-{tag}-{}-{}",
+        std::process::id(),
+        mghub_core::util::random_device_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn init_tracing() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+    });
+}
+
+async fn start_node(dir: &std::path::Path, name: &str) -> Node {
+    init_tracing();
+    let mut config = NodeConfig::new(dir, name);
+    config.enable_mdns = false;
+    Node::start(config).await.unwrap()
+}
+
+/// Wait (up to 5 s) until `predicate` holds for a published state snapshot.
+async fn wait_until<F>(rx: &mut watch::Receiver<NodeState>, what: &str, predicate: F) -> NodeState
+where
+    F: Fn(&NodeState) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = rx.borrow_and_update().clone();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+            if rx.changed().await.is_err() {
+                panic!("node stopped while waiting for {what}");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+#[tokio::test]
+async fn manual_pairing_with_code_confirmation() {
+    let dir_a = temp_dir("manual-a");
+    let dir_b = temp_dir("manual-b");
+    let host = start_node(&dir_a, "Host").await;
+    let joiner = start_node(&dir_b, "Joiner").await;
+    let mut host_rx = host.subscribe();
+    let mut joiner_rx = joiner.subscribe();
+
+    host.begin_pairing().await.unwrap();
+    let port = host.state().listen_port;
+    joiner
+        .pair_manual(&format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Host is asked to accept, showing the same 6-digit code as the joiner.
+    let host_state = wait_until(&mut host_rx, "incoming request", |s| {
+        matches!(s.pairing, Some(PairingUi::Incoming { .. }))
+    })
+    .await;
+    let joiner_state = wait_until(&mut joiner_rx, "challenge", |s| {
+        matches!(s.pairing, Some(PairingUi::Joining { .. }))
+    })
+    .await;
+    let (host_code, joiner_code, can_confirm) = match (&host_state.pairing, &joiner_state.pairing) {
+        (
+            Some(PairingUi::Incoming { code: hc, .. }),
+            Some(PairingUi::Joining { code: jc, can_confirm, .. }),
+        ) => (hc.clone(), jc.clone(), *can_confirm),
+        _ => unreachable!(),
+    };
+    assert_eq!(host_code.len(), 6);
+    assert_eq!(host_code, joiner_code);
+    assert!(can_confirm, "manual joins must be confirmed by the user");
+
+    // Both users accept.
+    host.confirm_pairing(true);
+    joiner.confirm_pairing(true);
+
+    let host_state = wait_until(&mut host_rx, "host sees joiner online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    let joiner_state = wait_until(&mut joiner_rx, "joiner sees host online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+
+    assert!(host_state.pairing.is_none());
+    assert_eq!(host_state.devices[0].name, "Joiner");
+    assert_eq!(joiner_state.devices[0].name, "Host");
+    assert_eq!(host_state.devices[0].pin, joiner_state.self_pin);
+    assert_eq!(joiner_state.devices[0].pin, host_state.self_pin);
+
+    host.shutdown().await;
+    joiner.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn qr_payload_pairing_verifies_pin_and_auto_confirms_joiner() {
+    let dir_a = temp_dir("qr-a");
+    let dir_b = temp_dir("qr-b");
+    let host = start_node(&dir_a, "Host").await;
+    let joiner = start_node(&dir_b, "Joiner").await;
+    let mut host_rx = host.subscribe();
+    let mut joiner_rx = joiner.subscribe();
+
+    let payload = host.begin_pairing().await.unwrap();
+    assert!(payload.starts_with("mghub://pair?"));
+    joiner.pair_with_payload(&payload).await.unwrap();
+
+    let host_state = wait_until(&mut host_rx, "incoming request", |s| {
+        matches!(s.pairing, Some(PairingUi::Incoming { .. }))
+    })
+    .await;
+    // The joiner already confirmed (the QR pins the host key) and waits for us.
+    wait_until(&mut joiner_rx, "joiner waiting", |s| {
+        matches!(s.pairing, Some(PairingUi::Joining { can_confirm: false, .. }))
+    })
+    .await;
+
+    let host_code = match &host_state.pairing {
+        Some(PairingUi::Incoming { code, .. }) => code.clone(),
+        _ => unreachable!(),
+    };
+    let joiner_code = match &joiner.state().pairing {
+        Some(PairingUi::Joining { code, .. }) => code.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(host_code, joiner_code);
+
+    host.confirm_pairing(true);
+
+    let st = wait_until(&mut host_rx, "host online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    wait_until(&mut joiner_rx, "joiner online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    assert_eq!(st.devices[0].name, "Joiner");
+
+    host.shutdown().await;
+    joiner.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn rejected_pairing_leaves_no_trust() {
+    let dir_a = temp_dir("reject-a");
+    let dir_b = temp_dir("reject-b");
+    let host = start_node(&dir_a, "Host").await;
+    let joiner = start_node(&dir_b, "Joiner").await;
+    let mut host_rx = host.subscribe();
+    let mut joiner_rx = joiner.subscribe();
+
+    host.begin_pairing().await.unwrap();
+    let port = host.state().listen_port;
+    joiner
+        .pair_manual(&format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    wait_until(&mut host_rx, "incoming request", |s| {
+        matches!(s.pairing, Some(PairingUi::Incoming { .. }))
+    })
+    .await;
+    wait_until(&mut joiner_rx, "challenge", |s| {
+        matches!(s.pairing, Some(PairingUi::Joining { .. }))
+    })
+    .await;
+
+    host.confirm_pairing(false);
+    wait_until(&mut joiner_rx, "pairing cleared", |s| {
+        s.pairing.is_none()
+    })
+    .await;
+    assert!(joiner.state().devices.is_empty());
+    assert!(host.state().devices.is_empty());
+
+    host.shutdown().await;
+    joiner.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
