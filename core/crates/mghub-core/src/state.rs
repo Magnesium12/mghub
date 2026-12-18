@@ -18,6 +18,52 @@ pub struct DeviceView {
     pub permissions: u32,
 }
 
+/// Direction of a file transfer relative to this device.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    /// This device offers and sends the file.
+    Send,
+    /// A peer offered the file and this device receives it.
+    Receive,
+}
+
+/// Lifecycle of a file transfer as shown in the UI.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferStatus {
+    /// Offer sent/received; waiting for the receiver to accept or decline.
+    Pending,
+    /// Accepted; waiting for or streaming file data.
+    Active,
+    /// All bytes arrived and the SHA-256 checksum matched.
+    Completed,
+    /// The transfer failed (I/O, protocol, checksum, disconnect).
+    Failed,
+    /// The user or peer cancelled/declined the transfer.
+    Cancelled,
+}
+
+/// A file transfer shown in the UI.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferView {
+    pub id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub bytes_transferred: u64,
+    pub direction: TransferDirection,
+    pub status: TransferStatus,
+    /// Human-readable failure reason, when `status` is `Failed` or cancelled
+    /// by a peer with a reason.
+    pub error: Option<String>,
+    /// Source path on the sender or final destination on the receiver.
+    pub path: Option<String>,
+    /// Verified SHA-256 hex digest once the transfer completed.
+    pub sha256: Option<String>,
+}
+
 /// The active pairing interaction, if any.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -41,6 +87,8 @@ pub struct NodeState {
     pub devices: Vec<DeviceView>,
     /// Discovered devices that are not paired yet.
     pub nearby: Vec<DeviceView>,
+    /// Current/recent file transfers (active, pending or finished recently).
+    pub transfers: Vec<TransferView>,
     pub pairing: Option<PairingUi>,
     /// Transient user-facing message (pairing failures etc.).
     pub notice: Option<String>,

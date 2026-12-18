@@ -10,7 +10,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
@@ -25,7 +28,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.mghub_ffi.HubState
 import uniffi.mghub_ffi.MghubNode
 import uniffi.mghub_ffi.StateListener
+import uniffi.mghub_ffi.TransferDirection
+import uniffi.mghub_ffi.TransferStatus
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Foreground service that owns the mghub node for the lifetime of the app.
@@ -35,6 +41,10 @@ import java.io.File
 class HubService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var multicastLock: WifiManager.MulticastLock? = null
+    /** Transfer ids already copied into MediaStore Downloads. */
+    private val importedTransfers = ConcurrentHashMap.newKeySet<String>()
+    /** Outgoing transfer ids whose staged share file has been cleaned up. */
+    private val cleanedSends = ConcurrentHashMap.newKeySet<String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -78,6 +88,8 @@ class HubService : Service() {
                 created.setListener(object : StateListener {
                     override fun onState(state: HubState) {
                         _state.value = state
+                        importCompletedReceives(state)
+                        cleanupStagedSends(state)
                     }
                 })
                 HubService.node = created
@@ -98,6 +110,65 @@ class HubService : Service() {
             withTimeoutOrNull(1500) { runCatching { current.shutdown() } }
         }
         runCatching { current.close() }
+    }
+
+    /**
+     * When the core finishes receiving a file into the app staging folder,
+     * copy it into MediaStore Downloads and delete the staging copy. Runs on
+     * the service scope (IO) so the state callback returns immediately.
+     */
+    private fun importCompletedReceives(state: HubState) {
+        for (transfer in state.transfers) {
+            if (transfer.direction != TransferDirection.RECEIVE) continue
+            if (transfer.status != TransferStatus.COMPLETED) continue
+            val path = transfer.path ?: continue
+            if (!importedTransfers.add(transfer.id)) continue
+            scope.launch {
+                val source = File(path)
+                val imported = if (!source.isFile) {
+                    false
+                } else {
+                    runCatching {
+                        importToDownloads(applicationContext, source, transfer.fileName)
+                    }.getOrNull() != null
+                }
+                if (imported) {
+                    runCatching { source.delete() }
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(
+                            applicationContext,
+                            "${transfer.fileName} saved to Downloads",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Delete the cache copy of a shared file once its outgoing transfer is no
+     * longer pending/active. Only paths under `cacheDir/shared` are touched.
+     */
+    private fun cleanupStagedSends(state: HubState) {
+        val sharedRoot = File(cacheDir, "shared").absolutePath + File.separator
+        for (transfer in state.transfers) {
+            if (transfer.direction != TransferDirection.SEND) continue
+            if (transfer.status == TransferStatus.PENDING || transfer.status == TransferStatus.ACTIVE) continue
+            val path = transfer.path ?: continue
+            if (!path.startsWith(sharedRoot)) continue
+            if (!cleanedSends.add(transfer.id)) continue
+            scope.launch {
+                val source = File(path)
+                runCatching { source.delete() }
+                // Each share gets its own UUID folder; remove it if now empty.
+                runCatching {
+                    source.parentFile
+                        ?.takeIf { it.absolutePath.startsWith(sharedRoot) }
+                        ?.delete()
+                }
+            }
+        }
     }
 
     /** Android needs a multicast lock for mDNS traffic to reach user space. */

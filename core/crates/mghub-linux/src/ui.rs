@@ -18,6 +18,8 @@ use mghub_core::state::{NodeState, PairingUi};
 use mghub_core::{Node, Result as CoreResult};
 
 use crate::qr_view::QrView;
+use crate::transfer_actions;
+use crate::transfer_ui;
 
 /// Messages delivered to the GTK main loop.
 pub enum UiMessage {
@@ -98,6 +100,13 @@ pub fn build(
         .title("Nearby devices")
         .build();
     devices_box.append(&nearby_group);
+
+    // File transfers: pending offers, active progress and recent results.
+    let transfers_group = adw::PreferencesGroup::builder()
+        .title("Transfers")
+        .build();
+    transfers_group.set_visible(false);
+    devices_box.append(&transfers_group);
 
     let self_label = gtk::Label::new(None);
     self_label.add_css_class("dim-label");
@@ -280,6 +289,8 @@ pub fn build(
         nearby_empty,
         paired_rows: RefCell::new(Vec::new()),
         nearby_rows: RefCell::new(Vec::new()),
+        transfers_group,
+        transfer_rows: RefCell::new(Vec::new()),
         pair_stack,
         entry,
         qr,
@@ -413,6 +424,8 @@ pub struct Ui {
     nearby_empty: gtk::Label,
     paired_rows: RefCell<Vec<gtk::Widget>>,
     nearby_rows: RefCell<Vec<gtk::Widget>>,
+    transfers_group: adw::PreferencesGroup,
+    transfer_rows: RefCell<Vec<gtk::Widget>>,
     pair_stack: gtk::Stack,
     entry: gtk::Entry,
     qr: QrView,
@@ -602,6 +615,27 @@ impl Ui {
                     .title(&device.name)
                     .subtitle(&subtitle)
                     .build();
+                let send = gtk::Button::with_label("Send file");
+                send.add_css_class("flat");
+                send.set_valign(Align::Center);
+                send.set_tooltip_text(Some("Send a file to this device"));
+                {
+                    let window = self.window.clone();
+                    let node = self.node.clone();
+                    let rt = self.rt.clone();
+                    let tx = self.ui_tx.clone();
+                    let id = device.id.clone();
+                    send.connect_clicked(move |_| {
+                        transfer_actions::choose_file_and_send(
+                            window.clone(),
+                            node.clone(),
+                            rt.clone(),
+                            tx.clone(),
+                            id.clone(),
+                        );
+                    });
+                }
+                row.add_suffix(&send);
                 let forget = gtk::Button::with_label("Forget");
                 forget.add_css_class("flat");
                 forget.set_valign(Align::Center);
@@ -638,6 +672,29 @@ impl Ui {
                 let widget: gtk::Widget = row.upcast();
                 self.nearby_group.add(&widget);
                 rows.push(widget);
+            }
+        }
+
+        // File transfers: rebuild rows from the snapshot (newest first).
+        {
+            let mut rows = self.transfer_rows.borrow_mut();
+            for row in rows.drain(..) {
+                self.transfers_group.remove(&row);
+            }
+            self.transfers_group
+                .set_visible(!state.transfers.is_empty());
+            if !state.transfers.is_empty() {
+                let callbacks = transfer_actions::callbacks(
+                    self.window.clone(),
+                    self.node.clone(),
+                    self.rt.clone(),
+                    self.ui_tx.clone(),
+                );
+                for transfer in state.transfers.iter().rev() {
+                    let widget = transfer_ui::build_transfer_row(transfer, &callbacks);
+                    self.transfers_group.add(&widget);
+                    rows.push(widget);
+                }
             }
         }
     }

@@ -768,6 +768,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_cancel_pairing(
     ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_cancel_transfer(
+    ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_clear_notice(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_confirm_pairing(
@@ -777,6 +779,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_pair_manual(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_pair_with_payload(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_respond_transfer(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_file(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_listener(
     ): Int
@@ -820,6 +826,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_cancel_pairing(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_cancel_transfer(`ptr`: Long,`transferId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_mghub_ffi_fn_method_mghubnode_clear_notice(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_mghub_ffi_fn_method_mghubnode_confirm_pairing(`ptr`: Long,`accept`: Byte,uniffi_out_err: Pointer, 
@@ -829,6 +837,10 @@ internal object UniffiLib {
     external fun uniffi_mghub_ffi_fn_method_mghubnode_pair_manual(`ptr`: Long,`addr`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_pair_with_payload(`ptr`: Long,`payload`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_respond_transfer(`ptr`: Long,`transferId`: RustBuffer.ByValue,`accept`: Byte,`saveDir`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_send_file(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_set_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -974,6 +986,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_cancel_pairing() and 0xFFFF) != 13633) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_cancel_transfer() and 0xFFFF) != 27414) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_clear_notice() and 0xFFFF) != 29575) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -987,6 +1002,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_pair_with_payload() and 0xFFFF) != 21966) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_respond_transfer() and 0xFFFF) != 1395) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_file() and 0xFFFF) != 42478) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_listener() and 0xFFFF) != 44845) {
@@ -1289,6 +1310,29 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
 /**
  * @suppress
  */
+public object FfiConverterULong: FfiConverter<ULong, Long> {
+    override fun lift(value: Long): ULong {
+        return value.toULong()
+    }
+
+    override fun read(buf: ByteBuffer): ULong {
+        return lift(buf.getLong())
+    }
+
+    override fun lower(value: ULong): Long {
+        return value.toLong()
+    }
+
+    override fun allocationSize(value: ULong) = 8UL
+
+    override fun write(value: ULong, buf: ByteBuffer) {
+        buf.putLong(value.toLong())
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
     override fun lift(value: Byte): Boolean {
         return value.toInt() != 0
@@ -1500,6 +1544,11 @@ public interface MghubNodeInterface {
     fun `cancelPairing`()
     
     /**
+     * Cancel a pending or active transfer and notify the peer.
+     */
+    fun `cancelTransfer`(`transferId`: kotlin.String)
+    
+    /**
      * Dismiss the transient notice.
      */
     fun `clearNotice`()
@@ -1523,6 +1572,19 @@ public interface MghubNodeInterface {
      * Join a host from a scanned or pasted pairing URI.
      */
     suspend fun `pairWithPayload`(`payload`: kotlin.String)
+    
+    /**
+     * Accept or decline a pending incoming transfer offer. On acceptance,
+     * `save_dir` is the destination folder (platform staging folder or a
+     * user-chosen folder); `None` uses the core's default incoming folder.
+     */
+    suspend fun `respondTransfer`(`transferId`: kotlin.String, `accept`: kotlin.Boolean, `saveDir`: kotlin.String?)
+    
+    /**
+     * Offer a local file (`path`) to a paired, online device. Returns the new
+     * transfer id; follow the `transfers` list in state for progress/result.
+     */
+    suspend fun `sendFile`(`deviceId`: kotlin.String, `path`: kotlin.String): kotlin.String
     
     /**
      * Install (or replace) the state listener. The current state is delivered
@@ -1711,6 +1773,22 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
 
     
     /**
+     * Cancel a pending or active transfer and notify the peer.
+     */override fun `cancelTransfer`(`transferId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_cancel_transfer(
+        it,
+        
+        FfiConverterString.lower(`transferId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Dismiss the transient notice.
      */override fun `clearNotice`()
         = 
@@ -1803,6 +1881,63 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
         // lift function
         { },
         
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Accept or decline a pending incoming transfer offer. On acceptance,
+     * `save_dir` is the destination folder (platform staging folder or a
+     * user-chosen folder); `None` uses the core's default incoming folder.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `respondTransfer`(`transferId`: kotlin.String, `accept`: kotlin.Boolean, `saveDir`: kotlin.String?) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_respond_transfer(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`transferId`),
+        FfiConverterBoolean.lower(`accept`),
+        FfiConverterOptionalString.lower(`saveDir`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Offer a local file (`path`) to a paired, online device. Returns the new
+     * transfer id; follow the `transfers` list in state for progress/result.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sendFile`(`deviceId`: kotlin.String, `path`: kotlin.String) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_send_file(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterString.lower(`path`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
         // Error FFI converter
         MghubException.ErrorHandler,
     )
@@ -2316,6 +2451,8 @@ data class HubState (
     , 
     var `nearby`: List<DeviceInfo>
     , 
+    var `transfers`: List<TransferInfo>
+    , 
     var `pairing`: PairingState?
     , 
     var `notice`: kotlin.String?
@@ -2341,6 +2478,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterUShort.read(buf),
             FfiConverterSequenceTypeDeviceInfo.read(buf),
             FfiConverterSequenceTypeDeviceInfo.read(buf),
+            FfiConverterSequenceTypeTransferInfo.read(buf),
             FfiConverterOptionalTypePairingState.read(buf),
             FfiConverterOptionalString.read(buf),
         )
@@ -2353,6 +2491,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterUShort.allocationSize(value.`listenPort`) +
             FfiConverterSequenceTypeDeviceInfo.allocationSize(value.`devices`) +
             FfiConverterSequenceTypeDeviceInfo.allocationSize(value.`nearby`) +
+            FfiConverterSequenceTypeTransferInfo.allocationSize(value.`transfers`) +
             FfiConverterOptionalTypePairingState.allocationSize(value.`pairing`) +
             FfiConverterOptionalString.allocationSize(value.`notice`)
     )
@@ -2364,6 +2503,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterUShort.write(value.`listenPort`, buf)
             FfiConverterSequenceTypeDeviceInfo.write(value.`devices`, buf)
             FfiConverterSequenceTypeDeviceInfo.write(value.`nearby`, buf)
+            FfiConverterSequenceTypeTransferInfo.write(value.`transfers`, buf)
             FfiConverterOptionalTypePairingState.write(value.`pairing`, buf)
             FfiConverterOptionalString.write(value.`notice`, buf)
     }
@@ -2407,6 +2547,98 @@ public object FfiConverterTypeQrCode: FfiConverterRustBuffer<QrCode> {
     override fun write(value: QrCode, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`size`, buf)
             FfiConverterByteArray.write(value.`modules`, buf)
+    }
+}
+
+
+
+/**
+ * A file transfer shown in the UI (pending offer, active progress or result).
+ */
+data class TransferInfo (
+    var `id`: kotlin.String
+    , 
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `fileName`: kotlin.String
+    , 
+    var `fileSize`: kotlin.ULong
+    , 
+    var `bytesTransferred`: kotlin.ULong
+    , 
+    var `direction`: TransferDirection
+    , 
+    var `status`: TransferStatus
+    , 
+    var `error`: kotlin.String?
+    , 
+    /**
+     * Source path on the sender or destination path on the receiver.
+     */
+    var `path`: kotlin.String?
+    , 
+    /**
+     * Verified SHA-256 hex digest once completed.
+     */
+    var `sha256`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTransferInfo: FfiConverterRustBuffer<TransferInfo> {
+    override fun read(buf: ByteBuffer): TransferInfo {
+        return TransferInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeTransferDirection.read(buf),
+            FfiConverterTypeTransferStatus.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TransferInfo) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterString.allocationSize(value.`fileName`) +
+            FfiConverterULong.allocationSize(value.`fileSize`) +
+            FfiConverterULong.allocationSize(value.`bytesTransferred`) +
+            FfiConverterTypeTransferDirection.allocationSize(value.`direction`) +
+            FfiConverterTypeTransferStatus.allocationSize(value.`status`) +
+            FfiConverterOptionalString.allocationSize(value.`error`) +
+            FfiConverterOptionalString.allocationSize(value.`path`) +
+            FfiConverterOptionalString.allocationSize(value.`sha256`)
+    )
+
+    override fun write(value: TransferInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterString.write(value.`fileName`, buf)
+            FfiConverterULong.write(value.`fileSize`, buf)
+            FfiConverterULong.write(value.`bytesTransferred`, buf)
+            FfiConverterTypeTransferDirection.write(value.`direction`, buf)
+            FfiConverterTypeTransferStatus.write(value.`status`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+            FfiConverterOptionalString.write(value.`path`, buf)
+            FfiConverterOptionalString.write(value.`sha256`, buf)
     }
 }
 
@@ -2600,6 +2832,83 @@ public object FfiConverterTypePairingState : FfiConverterRustBuffer<PairingState
 
 
 
+/**
+ * Direction of a file transfer relative to this device.
+ */
+
+enum class TransferDirection {
+    
+    SEND,
+    RECEIVE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTransferDirection: FfiConverterRustBuffer<TransferDirection> {
+    override fun read(buf: ByteBuffer) = try {
+        TransferDirection.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: TransferDirection) = 4UL
+
+    override fun write(value: TransferDirection, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * Lifecycle of a file transfer.
+ */
+
+enum class TransferStatus {
+    
+    PENDING,
+    ACTIVE,
+    COMPLETED,
+    FAILED,
+    CANCELLED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTransferStatus: FfiConverterRustBuffer<TransferStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        TransferStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: TransferStatus) = 4UL
+
+    override fun write(value: TransferStatus, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 
 /**
  * @suppress
@@ -2686,6 +2995,34 @@ public object FfiConverterSequenceTypeDeviceInfo: FfiConverterRustBuffer<List<De
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeDeviceInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeTransferInfo: FfiConverterRustBuffer<List<TransferInfo>> {
+    override fun read(buf: ByteBuffer): List<TransferInfo> {
+        val len = buf.getInt()
+        return List<TransferInfo>(len) {
+            FfiConverterTypeTransferInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TransferInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTransferInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TransferInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTransferInfo.write(it, buf)
         }
     }
 }

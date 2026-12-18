@@ -13,6 +13,7 @@
 //! * [`pairing`]   — pairing URI payload and the 6-digit short authentication string
 //! * [`qr`]        — QR matrix generation for pairing payloads
 //! * [`protocol`]  — framed CBOR control messages
+//! * [`transfer`]  — streaming file chunks, SHA-256 checksums and safe paths
 //! * [`transport`] — TLS 1.3 streams with pinned-key peer reports
 //! * [`discovery`] — mDNS/DNS-SD presence
 //! * [`engine`]    — the supervisor actor tying everything together
@@ -26,6 +27,7 @@ pub mod pairing;
 pub mod protocol;
 pub mod qr;
 pub mod state;
+pub mod transfer;
 pub mod transport;
 pub mod trust;
 pub mod util;

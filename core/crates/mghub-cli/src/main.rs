@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mghub_core::state::{NodeState, PairingUi};
+use mghub_core::state::{NodeState, PairingUi, TransferDirection, TransferStatus};
 use mghub_core::{Node, NodeConfig};
 use tracing_subscriber::EnvFilter;
 
@@ -218,6 +218,34 @@ fn report_changes(node: &Node, last: &NodeState, state: &NodeState, yes: bool) {
     for old in &last.nearby {
         if !state.nearby.iter().any(|d| d.id == old.id) {
             println!("NEARBY gone id={}", old.id);
+        }
+    }
+
+    // File transfers: new offers/transfers and status transitions.
+    for transfer in &state.transfers {
+        let previous = last.transfers.iter().find(|t| t.id == transfer.id);
+        if previous.is_none() || previous.map(|t| t.status) != Some(transfer.status) {
+            let direction = match transfer.direction {
+                TransferDirection::Send => "send",
+                TransferDirection::Receive => "receive",
+            };
+            let status = match transfer.status {
+                TransferStatus::Pending => "pending",
+                TransferStatus::Active => "active",
+                TransferStatus::Completed => "completed",
+                TransferStatus::Failed => "failed",
+                TransferStatus::Cancelled => "cancelled",
+            };
+            println!(
+                "TRANSFER id={} direction={} status={} peer=\"{}\" file=\"{}\" size={} bytes={}",
+                transfer.id,
+                direction,
+                status,
+                transfer.peer_name,
+                transfer.file_name,
+                transfer.file_size,
+                transfer.bytes_transferred
+            );
         }
     }
 

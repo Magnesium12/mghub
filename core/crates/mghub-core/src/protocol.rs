@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::error::{Error, Result};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest control frame we are willing to read or write.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
@@ -41,6 +41,42 @@ pub struct PairChallenge {
     pub nonce: String,
 }
 
+/// Sent first on a dedicated transfer data connection to claim a transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferOpen {
+    pub transfer_id: String,
+}
+
+/// Sender offers a file to a paired peer. The receiver must answer with a
+/// [`TransferResponse`] before the sender opens the data connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferOffer {
+    pub transfer_id: String,
+    pub file_name: String,
+    pub file_size: u64,
+}
+
+/// Receiver's answer to a [`TransferOffer`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferResponse {
+    pub transfer_id: String,
+    pub accepted: bool,
+}
+
+/// Either side cancels a pending or active transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferCancel {
+    pub transfer_id: String,
+}
+
+/// Trailer sent on the data connection after all file chunks: carries the
+/// sender's SHA-256 so the receiver can verify what it wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferComplete {
+    pub transfer_id: String,
+    pub sha256: String,
+}
+
 /// Every control message that can travel on a connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -52,6 +88,12 @@ pub enum Message {
     /// A side's user decision. The device is trusted only once each side has
     /// both sent and received `accepted: true`.
     PairConfirm { accepted: bool },
+    /// First frame on a dedicated file-data connection.
+    TransferOpen(TransferOpen),
+    TransferOffer(TransferOffer),
+    TransferResponse(TransferResponse),
+    TransferCancel(TransferCancel),
+    TransferComplete(TransferComplete),
 }
 
 /// Encode and write one framed message.

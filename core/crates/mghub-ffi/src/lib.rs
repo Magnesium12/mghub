@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use mghub_core::state::{DeviceView, NodeState, PairingUi};
+use mghub_core::state::{self as core_state, DeviceView, NodeState, PairingUi};
 use mghub_core::{Node, NodeConfig};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -119,6 +119,68 @@ impl From<&PairingUi> for PairingState {
     }
 }
 
+/// Direction of a file transfer relative to this device.
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum TransferDirection {
+    Send,
+    Receive,
+}
+
+/// Lifecycle of a file transfer.
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum TransferStatus {
+    Pending,
+    Active,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// A file transfer shown in the UI (pending offer, active progress or result).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct TransferInfo {
+    pub id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub bytes_transferred: u64,
+    pub direction: TransferDirection,
+    pub status: TransferStatus,
+    pub error: Option<String>,
+    /// Source path on the sender or destination path on the receiver.
+    pub path: Option<String>,
+    /// Verified SHA-256 hex digest once completed.
+    pub sha256: Option<String>,
+}
+
+impl From<&core_state::TransferView> for TransferInfo {
+    fn from(v: &core_state::TransferView) -> Self {
+        Self {
+            id: v.id.clone(),
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            file_name: v.file_name.clone(),
+            file_size: v.file_size,
+            bytes_transferred: v.bytes_transferred,
+            direction: match v.direction {
+                core_state::TransferDirection::Send => TransferDirection::Send,
+                core_state::TransferDirection::Receive => TransferDirection::Receive,
+            },
+            status: match v.status {
+                core_state::TransferStatus::Pending => TransferStatus::Pending,
+                core_state::TransferStatus::Active => TransferStatus::Active,
+                core_state::TransferStatus::Completed => TransferStatus::Completed,
+                core_state::TransferStatus::Failed => TransferStatus::Failed,
+                core_state::TransferStatus::Cancelled => TransferStatus::Cancelled,
+            },
+            error: v.error.clone(),
+            path: v.path.clone(),
+            sha256: v.sha256.clone(),
+        }
+    }
+}
+
 /// Complete UI state snapshot.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct HubState {
@@ -128,6 +190,7 @@ pub struct HubState {
     pub listen_port: u16,
     pub devices: Vec<DeviceInfo>,
     pub nearby: Vec<DeviceInfo>,
+    pub transfers: Vec<TransferInfo>,
     pub pairing: Option<PairingState>,
     pub notice: Option<String>,
 }
@@ -141,6 +204,7 @@ impl From<&NodeState> for HubState {
             listen_port: s.listen_port,
             devices: s.devices.iter().map(DeviceInfo::from).collect(),
             nearby: s.nearby.iter().map(DeviceInfo::from).collect(),
+            transfers: s.transfers.iter().map(TransferInfo::from).collect(),
             pairing: s.pairing.as_ref().map(PairingState::from),
             notice: s.notice.clone(),
         }
@@ -298,6 +362,37 @@ impl MghubNode {
     pub async fn pair_manual(&self, addr: String) -> Result<(), MghubError> {
         let node = self.require_node();
         Ok(node.pair_manual(&addr).await?)
+    }
+
+    // ----- files -----------------------------------------------------------
+
+    /// Offer a local file (`path`) to a paired, online device. Returns the new
+    /// transfer id; follow the `transfers` list in state for progress/result.
+    pub async fn send_file(&self, device_id: String, path: String) -> Result<String, MghubError> {
+        let node = self.require_node();
+        Ok(node
+            .send_file(&device_id, std::path::Path::new(&path))
+            .await?)
+    }
+
+    /// Accept or decline a pending incoming transfer offer. On acceptance,
+    /// `save_dir` is the destination folder (platform staging folder or a
+    /// user-chosen folder); `None` uses the core's default incoming folder.
+    pub async fn respond_transfer(
+        &self,
+        transfer_id: String,
+        accept: bool,
+        save_dir: Option<String>,
+    ) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node
+            .respond_transfer(&transfer_id, accept, save_dir.map(Into::into))
+            .await?)
+    }
+
+    /// Cancel a pending or active transfer and notify the peer.
+    pub fn cancel_transfer(&self, transfer_id: String) {
+        self.require_node().cancel_transfer(&transfer_id);
     }
 
     // ----- devices / misc ---------------------------------------------------

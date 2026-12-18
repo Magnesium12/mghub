@@ -72,6 +72,8 @@ fun DevicesScreen(
     banner: String?,
     onPair: () -> Unit,
     onForget: (String) -> Unit,
+    onRespondTransfer: (String, Boolean) -> Unit,
+    onCancelTransfer: (String) -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -107,6 +109,22 @@ fun DevicesScreen(
                     HorizontalDivider()
                 }
 
+                if (state.transfers.isNotEmpty()) {
+                    item { SectionHeader("Transfers") }
+                    items(
+                        state.transfers.asReversed(),
+                        key = { "transfer-${it.id}" },
+                    ) { transfer ->
+                        TransferRow(
+                            transfer = transfer,
+                            onAccept = { onRespondTransfer(transfer.id, true) },
+                            onDecline = { onRespondTransfer(transfer.id, false) },
+                            onCancel = { onCancelTransfer(transfer.id) },
+                        )
+                        HorizontalDivider()
+                    }
+                }
+
                 item { SectionHeader("Nearby devices") }
                 if (state.nearby.isEmpty()) {
                     item { EmptyHint("Looking for other mghub devices on this network…") }
@@ -128,26 +146,6 @@ fun DevicesScreen(
             }
         }
     }
-}
-
-@Composable
-private fun SectionHeader(title: String) {
-    Text(
-        text = title,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 4.dp),
-    )
-}
-
-@Composable
-private fun EmptyHint(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-    )
 }
 
 @Composable
@@ -485,20 +483,5 @@ fun QrCodeView(payload: String, modifier: Modifier = Modifier) {
                 }
             }
         }
-    }
-}
-
-@Composable
-fun ErrorBanner(message: String) {
-    Surface(
-        color = MaterialTheme.colorScheme.errorContainer,
-        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-        )
     }
 }

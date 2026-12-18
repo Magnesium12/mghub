@@ -6,6 +6,8 @@
 //! Usage: `mghub [--dir PATH] [--name NAME] [--no-mdns]`
 
 mod qr_view;
+mod transfer_actions;
+mod transfer_ui;
 mod ui;
 
 use std::path::PathBuf;

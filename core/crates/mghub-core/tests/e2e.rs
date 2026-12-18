@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use mghub_core::state::PairingUi;
+use mghub_core::state::{PairingUi, TransferDirection, TransferStatus};
 use mghub_core::{Node, NodeConfig, NodeState};
 use tokio::sync::watch;
 
@@ -159,6 +159,95 @@ async fn qr_payload_pairing_verifies_pin_and_auto_confirms_joiner() {
     })
     .await;
     assert_eq!(st.devices[0].name, "Joiner");
+
+    host.shutdown().await;
+    joiner.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn sends_file_between_paired_nodes() {
+    let dir_a = temp_dir("file-a");
+    let dir_b = temp_dir("file-b");
+    let host = start_node(&dir_a, "Host").await;
+    let joiner = start_node(&dir_b, "Joiner").await;
+    let mut host_rx = host.subscribe();
+    let mut joiner_rx = joiner.subscribe();
+
+    // Pair quickly through the QR flow (joiner auto-confirms, host accepts).
+    let payload = host.begin_pairing().await.unwrap();
+    joiner.pair_with_payload(&payload).await.unwrap();
+    wait_until(&mut host_rx, "incoming request", |s| {
+        matches!(s.pairing, Some(PairingUi::Incoming { .. }))
+    })
+    .await;
+    host.confirm_pairing(true);
+    let host_state = wait_until(&mut host_rx, "host sees joiner online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    wait_until(&mut joiner_rx, "joiner sees host online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+
+    // Host sends a small file; joiner sees the offer, accepts into a folder.
+    let content = b"hello over mghub file transfer\n".repeat(200);
+    let source = dir_a.join("notes.txt");
+    std::fs::write(&source, &content).unwrap();
+    let peer_id = host_state.devices[0].id.clone();
+    let transfer_id = host.send_file(&peer_id, &source).await.unwrap();
+
+    wait_until(&mut joiner_rx, "incoming file offer", |s| {
+        s.transfers.iter().any(|t| {
+            t.id == transfer_id
+                && t.direction == TransferDirection::Receive
+                && t.status == TransferStatus::Pending
+                && t.file_name == "notes.txt"
+        })
+    })
+    .await;
+
+    let save_dir = dir_b.join("downloads");
+    joiner
+        .respond_transfer(&transfer_id, true, Some(save_dir.clone()))
+        .await
+        .unwrap();
+
+    let host_done = wait_until(&mut host_rx, "host transfer complete", |s| {
+        s.transfers
+            .iter()
+            .any(|t| t.id == transfer_id && t.status == TransferStatus::Completed)
+    })
+    .await;
+    let joiner_done = wait_until(&mut joiner_rx, "joiner transfer complete", |s| {
+        s.transfers
+            .iter()
+            .any(|t| t.id == transfer_id && t.status == TransferStatus::Completed)
+    })
+    .await;
+
+    let expected_hash = mghub_core::transfer::sha256_hex(&content);
+    let host_transfer = host_done
+        .transfers
+        .iter()
+        .find(|t| t.id == transfer_id)
+        .unwrap();
+    let joiner_transfer = joiner_done
+        .transfers
+        .iter()
+        .find(|t| t.id == transfer_id)
+        .unwrap();
+    assert_eq!(host_transfer.sha256.as_deref(), Some(expected_hash.as_str()));
+    assert_eq!(
+        joiner_transfer.sha256.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(joiner_transfer.bytes_transferred, content.len() as u64);
+    assert_eq!(std::fs::read(save_dir.join("notes.txt")).unwrap(), content);
+    // No partial file left behind.
+    assert!(!save_dir.join(format!(".mghub-{transfer_id}.part")).exists());
 
     host.shutdown().await;
     joiner.shutdown().await;

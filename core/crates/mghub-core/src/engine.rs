@@ -19,10 +19,16 @@
 //!    session; they must follow the `PairRequest` -> `PairChallenge` ->
 //!    `PairConfirm` exchange and both users must accept before the peer is
 //!    added to the trust store and the connection is upgraded.
+//!
+//! File transfers are orchestrated in [`file_transfer`]: they use dedicated
+//! data connections, but their state is still owned and published by this
+//! supervisor so UIs never have to combine two sources of truth.
+
+mod file_transfer;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +40,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use self::file_transfer::{TransferOutcome, TransferStore};
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::error::{Error, Result};
 use crate::identity::DeviceIdentity;
@@ -135,6 +142,21 @@ enum EngineEvent {
         error: String,
     },
     Discovery(DiscoveryEvent),
+    /// Inbound dedicated data connection whose first frame was `TransferOpen`.
+    TransferData {
+        transfer_id: String,
+        conn: SecureConnection,
+    },
+    /// A streaming task sent/received `bytes` of file data so far.
+    TransferProgress {
+        transfer_id: String,
+        bytes: u64,
+    },
+    /// A streaming task reached a final state (completed or failed).
+    TransferFinished {
+        transfer_id: String,
+        outcome: TransferOutcome,
+    },
 }
 
 /// Commands sent by [`Node`] methods to the supervisor.
@@ -156,6 +178,20 @@ enum Command {
     },
     ForgetDevice {
         device_id: String,
+    },
+    SendFile {
+        device_id: String,
+        path: PathBuf,
+        reply: oneshot::Sender<Result<String>>,
+    },
+    RespondTransfer {
+        transfer_id: String,
+        accept: bool,
+        save_dir: Option<PathBuf>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    CancelTransfer {
+        transfer_id: String,
     },
     ClearNotice,
     Shutdown {
@@ -211,6 +247,8 @@ struct TrustedConn {
     conn_id: u64,
     tx: mpsc::UnboundedSender<Message>,
     addr: SocketAddr,
+    /// Peer's listening port from its `Hello`, used to dial dedicated streams.
+    listen_port: u16,
     name: String,
     last_seen: Instant,
 }
@@ -243,6 +281,7 @@ impl Node {
     /// and start discovery. Returns once the node is ready to accept peers.
     pub async fn start(config: NodeConfig) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
+        let data_dir = config.data_dir.clone();
 
         let identity = Arc::new(DeviceIdentity::load_or_create(
             &config.data_dir,
@@ -276,6 +315,7 @@ impl Node {
                 })
                 .collect(),
             nearby: Vec::new(),
+            transfers: Vec::new(),
             pairing: None,
             notice: None,
         });
@@ -314,6 +354,7 @@ impl Node {
         let supervisor = Supervisor {
             identity,
             trust,
+            data_dir,
             listen_port,
             state_tx,
             ev_tx,
@@ -321,6 +362,7 @@ impl Node {
             pending: HashMap::new(),
             trusted: HashMap::new(),
             discovered: HashMap::new(),
+            transfers: TransferStore::new(),
             host_session: None,
             active_host_conn: None,
             active_join_conn: None,
@@ -400,6 +442,43 @@ impl Node {
         let _ = self.cmd_tx.send(Command::ClearNotice);
     }
 
+    /// Cancel a pending or active transfer and tell the peer.
+    pub fn cancel_transfer(&self, transfer_id: &str) {
+        let _ = self.cmd_tx.send(Command::CancelTransfer {
+            transfer_id: transfer_id.to_string(),
+        });
+    }
+
+    /// Offer a local file to a paired, online device. Returns the new transfer
+    /// id immediately; the receiver's acceptance arrives as a state update.
+    pub async fn send_file(&self, device_id: &str, path: &Path) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SendFile {
+            device_id: device_id.to_string(),
+            path: path.to_path_buf(),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Accept or decline a pending incoming file offer. On acceptance
+    /// `save_dir` is the destination folder; `None` uses `<data_dir>/incoming`.
+    pub async fn respond_transfer(
+        &self,
+        transfer_id: &str,
+        accept: bool,
+        save_dir: Option<PathBuf>,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::RespondTransfer {
+            transfer_id: transfer_id.to_string(),
+            accept,
+            save_dir,
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
     /// Stop the node: closes all connections and shuts discovery down.
     /// Idempotent; further calls after the first do nothing.
     pub async fn shutdown(&self) {
@@ -437,12 +516,15 @@ fn stopped() -> Error {
 // ---------------------------------------------------------------------------
 
 /// Spawn the read/write pump for a freshly handshaken connection and report it
-/// to the supervisor. The returned sender is how the supervisor writes to it;
-/// dropping all senders closes the connection.
+/// to the supervisor. `initial` is a message already read before handing the
+/// stream over (inbound control connections pre-read `Hello` to tell them apart
+/// from transfer data connections). The returned sender is how the supervisor
+/// writes to it; dropping all senders closes the connection.
 fn spawn_connection(
     conn: SecureConnection,
     inbound: bool,
     purpose: Option<DialPurpose>,
+    initial: Option<Message>,
     ev_tx: mpsc::UnboundedSender<EngineEvent>,
 ) -> mpsc::UnboundedSender<Message> {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
@@ -464,6 +546,11 @@ fn spawn_connection(
         };
         if ev_tx.send(opened).is_err() {
             return;
+        }
+        if let Some(initial) = initial {
+            if ev_tx.send(EngineEvent::ConnMessage { conn_id, msg: initial }).is_err() {
+                return;
+            }
         }
 
         let (mut reader, mut writer) = tokio::io::split(conn);
@@ -510,8 +597,34 @@ async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, ev_tx: mpsc::
         let ev_tx = ev_tx.clone();
         tokio::spawn(async move {
             match timeout(HANDSHAKE_TIMEOUT, transport::accept(&acceptor, tcp)).await {
-                Ok(Ok(conn)) => {
-                    let _tx = spawn_connection(conn, true, None, ev_tx);
+                Ok(Ok(mut conn)) => {
+                    // Every inbound connection identifies itself with its first
+                    // frame: `Hello` starts a control connection, `TransferOpen`
+                    // claims a dedicated file-data transfer connection.
+                    match timeout(HANDSHAKE_TIMEOUT, read_message(&mut conn)).await {
+                        Ok(Ok(Message::Hello(hello))) => {
+                            let _tx = spawn_connection(
+                                conn,
+                                true,
+                                None,
+                                Some(Message::Hello(hello)),
+                                ev_tx,
+                            );
+                        }
+                        Ok(Ok(Message::TransferOpen(open))) => {
+                            let _ = ev_tx.send(EngineEvent::TransferData {
+                                transfer_id: open.transfer_id,
+                                conn,
+                            });
+                        }
+                        Ok(Ok(_)) => {
+                            tracing::debug!("inbound connection from {addr}: unexpected first message")
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!("inbound first frame from {addr} failed: {e}")
+                        }
+                        Err(_) => tracing::debug!("inbound first frame from {addr} timed out"),
+                    }
                 }
                 Ok(Err(e)) => tracing::debug!("inbound handshake from {addr} failed: {e}"),
                 Err(_) => tracing::debug!("inbound handshake from {addr} timed out"),
@@ -532,7 +645,7 @@ fn spawn_dial(
     tokio::spawn(async move {
         let outcome = match timeout(HANDSHAKE_TIMEOUT, transport::connect(&client_config, addr)).await {
             Ok(Ok(conn)) => {
-                let _tx = spawn_connection(conn, false, Some(purpose), ev_tx);
+                let _tx = spawn_connection(conn, false, Some(purpose), None, ev_tx);
                 if let Some(reply) = reply {
                     let _ = reply.send(Ok(()));
                 }
@@ -560,6 +673,8 @@ fn spawn_dial(
 struct Supervisor {
     identity: Arc<DeviceIdentity>,
     trust: TrustStore,
+    /// Node data directory (default destination for received files).
+    data_dir: PathBuf,
     listen_port: u16,
     state_tx: watch::Sender<NodeState>,
     ev_tx: mpsc::UnboundedSender<EngineEvent>,
@@ -570,6 +685,8 @@ struct Supervisor {
     trusted: HashMap<String, TrustedConn>,
     /// Devices currently announced over mDNS, keyed by device id.
     discovered: HashMap<String, DiscoveredPeer>,
+    /// File transfers (pending, active and recently finished).
+    transfers: TransferStore,
     host_session: Option<HostSession>,
     active_host_conn: Option<u64>,
     active_join_conn: Option<u64>,
@@ -609,10 +726,11 @@ impl Supervisor {
             }
         }
 
-        // Dropping the writer senders closes every connection; dropping the
-        // Discovery guard shuts the mDNS daemon down.
+        // Dropping the writer senders closes every connection; abort any
+        // running transfer tasks and shut the mDNS daemon down.
         self.pending.clear();
         self.trusted.clear();
+        self.transfers.cancel_all();
         self.discovery.take();
     }
 
@@ -665,6 +783,7 @@ impl Supervisor {
             listen_port: self.listen_port,
             devices,
             nearby,
+            transfers: self.transfers.views(),
             pairing: self.pairing_ui(),
             notice: self.notice.as_ref().map(|(msg, _)| msg.clone()),
         }
@@ -760,9 +879,32 @@ impl Supervisor {
                     self.warn(format!("Could not update trust store: {e}"));
                     return;
                 }
+                // Cancel local transfers and tell the peer before dropping its
+                // control connection.
+                self.cancel_transfers_for_peer(&device_id, "Device forgotten", true);
                 // Dropping the sender closes the control connection.
                 self.trusted.remove(&device_id);
                 self.publish();
+            }
+            Command::SendFile {
+                device_id,
+                path,
+                reply,
+            } => {
+                let result = self.start_send_file(&device_id, path);
+                let _ = reply.send(result);
+            }
+            Command::RespondTransfer {
+                transfer_id,
+                accept,
+                save_dir,
+                reply,
+            } => {
+                let result = self.respond_transfer(&transfer_id, accept, save_dir);
+                let _ = reply.send(result);
+            }
+            Command::CancelTransfer { transfer_id } => {
+                self.cancel_transfer_with_reason(&transfer_id, "Cancelled", true);
             }
             Command::ClearNotice => {
                 self.notice = None;
@@ -1006,6 +1148,16 @@ impl Supervisor {
                 );
             }
             EngineEvent::Discovery(ev) => self.on_discovery(ev),
+            EngineEvent::TransferData { transfer_id, conn } => {
+                self.on_transfer_data(transfer_id, conn)
+            }
+            EngineEvent::TransferProgress { transfer_id, bytes } => {
+                self.on_transfer_progress(&transfer_id, bytes)
+            }
+            EngineEvent::TransferFinished {
+                transfer_id,
+                outcome,
+            } => self.on_transfer_finished(transfer_id, outcome),
         }
     }
 
@@ -1112,16 +1264,16 @@ impl Supervisor {
 
     fn on_conn_message(&mut self, conn_id: u64, msg: Message) {
         // Already-trusted control connection?
-        if let Some(conn) = self.trusted.values_mut().find(|c| c.conn_id == conn_id) {
-            conn.last_seen = Instant::now();
-            match msg {
-                Message::Ping(value) => {
-                    let _ = conn.tx.send(Message::Pong(value));
-                }
-                Message::Pong(_) | Message::Hello(_) => {}
-                // Feature messages arrive in later milestones.
-                _ => {}
+        let trusted_peer = self
+            .trusted
+            .iter()
+            .find(|(_, conn)| conn.conn_id == conn_id)
+            .map(|(peer_id, _)| peer_id.clone());
+        if let Some(peer_id) = trusted_peer {
+            if let Some(conn) = self.trusted.get_mut(&peer_id) {
+                conn.last_seen = Instant::now();
             }
+            self.handle_trusted_message(peer_id, msg);
             return;
         }
 
@@ -1158,8 +1310,9 @@ impl Supervisor {
                 }
                 let peer_id = hello.device_id.clone();
                 let peer_name = hello.name.clone();
+                let listen_port = hello.listen_port;
                 let (id, pin, addr, inbound) = (conn.id, conn.pin.clone(), conn.addr, conn.inbound);
-                self.promote(id, &pin, addr, conn.tx, inbound, &peer_id, &peer_name);
+                self.promote(id, &pin, addr, listen_port, conn.tx, inbound, &peer_id, &peer_name);
                 return None;
             }
             return Some(conn);
@@ -1370,6 +1523,7 @@ impl Supervisor {
             .map(|(id, _)| id.clone())
         {
             self.trusted.remove(&peer_id);
+            self.fail_pending_for_peer(&peer_id, "Device disconnected");
             dirty = true;
         }
 
@@ -1449,8 +1603,9 @@ impl Supervisor {
         self.active_host_conn = None;
         self.active_join_conn = None;
         self.notice = None;
+        let listen_port = conn.hello.as_ref().map(|h| h.listen_port).unwrap_or(0);
         let (id, pin, addr, inbound) = (conn.id, conn.pin.clone(), conn.addr, conn.inbound);
-        self.promote(id, &pin, addr, conn.tx, inbound, &peer_id, &peer_name);
+        self.promote(id, &pin, addr, listen_port, conn.tx, inbound, &peer_id, &peer_name);
         self.publish();
     }
 
@@ -1464,6 +1619,7 @@ impl Supervisor {
         conn_id: u64,
         _pin: &str,
         addr: SocketAddr,
+        listen_port: u16,
         tx: mpsc::UnboundedSender<Message>,
         inbound: bool,
         peer_id: &str,
@@ -1488,6 +1644,7 @@ impl Supervisor {
                 conn_id,
                 tx,
                 addr,
+                listen_port,
                 name: peer_name.to_string(),
                 last_seen: Instant::now(),
             },
@@ -1586,6 +1743,11 @@ impl Supervisor {
             attempts.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
             !attempts.is_empty()
         });
+
+        // Prune finished transfers after their UI display TTL.
+        if self.transfers.prune(now) {
+            dirty = true;
+        }
 
         // Notices fade out.
         if let Some((_, until)) = &self.notice {

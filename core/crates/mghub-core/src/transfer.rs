@@ -1,0 +1,476 @@
+//! Streaming file transfer helpers.
+//!
+//! File bytes never travel on the control connection. After a receiver accepts
+//! a [`crate::protocol::TransferOffer`], the sender dials a **dedicated** TLS
+//! connection and sends:
+//!
+//! 1. [`crate::protocol::Message::TransferOpen`] (identifies the transfer),
+//! 2. raw chunks: `u32` big-endian length followed by that many bytes
+//!    (at most [`CHUNK_SIZE`] = 1 MiB per chunk),
+//! 3. one final CBOR [`crate::protocol::Message::TransferComplete`] trailer
+//!    carrying the SHA-256 of everything sent.
+//!
+//! The receiver hashes the bytes as they arrive, writes to a hidden partial
+//! file in the destination directory, verifies the trailer hash, and only then
+//! renames the file into place. A failed or cancelled transfer removes its
+//! partial file through [`PartialFileGuard`].
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+use crate::error::{Error, Result};
+use crate::protocol::{read_message, write_message, Message, TransferComplete};
+
+/// Payload size of one file-data chunk (1 MiB).
+pub const CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Maximum accepted file-name length in bytes (typical filesystem limit).
+const MAX_FILE_NAME_LEN: usize = 255;
+
+/// Check that a peer-supplied file name is a plain name, not a path.
+///
+/// Receivers must never let a peer write outside the chosen destination
+/// directory, so separators, dot segments and control characters are rejected
+/// rather than silently rewritten.
+pub fn validate_file_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_FILE_NAME_LEN {
+        return Err(Error::InvalidInput("file name is empty or too long".into()));
+    }
+    if name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(Error::InvalidInput(format!("invalid file name {name:?}")));
+    }
+    Ok(())
+}
+
+/// Accept only bounded ids made of letters, digits, `-` and `_`.
+///
+/// Transfer ids are used in hidden partial-file names on the receiver, so a
+/// peer-supplied id must never contain path separators or dots.
+pub fn validate_transfer_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(Error::InvalidInput("invalid transfer id".into()));
+    }
+    Ok(())
+}
+
+/// Pick a destination path inside `dir` without overwriting an existing file
+/// (or a path already reserved by another active receive).
+///
+/// Collisions get a `" (1)"`, `" (2)"`, … suffix before the extension.
+pub fn pick_destination(dir: &Path, file_name: &str, reserved: &[PathBuf]) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() && !reserved.contains(&candidate) {
+        return candidate;
+    }
+
+    let path = Path::new(file_name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
+    let ext = path.extension().and_then(|s| s.to_str());
+    for n in 1..10_000u32 {
+        let name = match ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() && !reserved.contains(&candidate) {
+            return candidate;
+        }
+    }
+    // Practically unreachable; still stay inside `dir` and avoid overwriting.
+    dir.join(format!(
+        "{}-{}",
+        stem,
+        crate::util::random_device_id()
+    ))
+}
+
+/// Hidden temporary path used while a receive is in progress. It depends only
+/// on the transfer id so long destination names cannot exceed filesystem
+/// limits, and sits in the destination directory so the final rename is atomic.
+pub fn partial_path(final_path: &Path, transfer_id: &str) -> PathBuf {
+    let parent = final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".mghub-{transfer_id}.part"))
+}
+
+/// Lowercase hexadecimal SHA-256 digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_digest(&Sha256::digest(bytes))
+}
+
+/// Removes the partial file on every error/cancellation path unless disarmed
+/// after a successful rename.
+struct PartialFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartialFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Create a fresh partial file with owner-only permissions on Unix.
+fn create_partial_file(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
+/// Write one length-prefixed file chunk.
+async fn write_chunk<S: AsyncWrite + Unpin>(stream: &mut S, chunk: &[u8]) -> Result<()> {
+    if chunk.is_empty() || chunk.len() > CHUNK_SIZE {
+        return Err(Error::Internal(format!(
+            "invalid chunk length {}",
+            chunk.len()
+        )));
+    }
+    stream.write_all(&(chunk.len() as u32).to_be_bytes()).await?;
+    stream.write_all(chunk).await?;
+    Ok(())
+}
+
+/// Read and validate the length prefix of one file chunk.
+async fn read_chunk_len<S: AsyncRead + Unpin>(stream: &mut S) -> Result<usize> {
+    let mut header = [0u8; 4];
+    match stream.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(Error::Closed),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > CHUNK_SIZE {
+        return Err(Error::Protocol(format!("invalid chunk length {len}")));
+    }
+    Ok(len)
+}
+
+/// Read and send `file_size` bytes from `file` in chunk frames, hashing as we
+/// go. Returns the SHA-256 hex digest of the bytes sent.
+async fn send_chunks<S, F>(
+    file: &mut tokio::fs::File,
+    stream: &mut S,
+    file_size: u64,
+    on_progress: &mut F,
+) -> Result<String>
+where
+    S: AsyncWrite + Unpin,
+    F: FnMut(u64),
+{
+    let mut hasher = Sha256::new();
+    let mut sent: u64 = 0;
+    let mut buf = vec![0u8; buffer_len(file_size)];
+
+    while sent < file_size {
+        let remaining = file_size - sent;
+        let want = remaining.min(CHUNK_SIZE as u64) as usize;
+        let read = file.read(&mut buf[..want]).await?;
+        if read == 0 {
+            // The file shrank after the offer was sent; abort rather than lie
+            // about the byte count in the completion trailer.
+            return Err(Error::Protocol(format!(
+                "source file ended early ({sent} of {file_size} bytes)"
+            )));
+        }
+        hasher.update(&buf[..read]);
+        write_chunk(stream, &buf[..read]).await?;
+        sent += read as u64;
+        on_progress(sent);
+    }
+
+    Ok(hex_digest(&hasher.finalize()))
+}
+
+/// Stream exactly `file_size` bytes from `path` followed by the checksum
+/// trailer. Returns the SHA-256 hex digest of the bytes sent.
+///
+/// Writes only to `stream` (the caller owns dialing/opening it and sends
+/// `TransferOpen` first on a real connection), so this is also directly
+/// testable over a duplex pipe.
+pub async fn send_file_over<S, F>(
+    stream: &mut S,
+    transfer_id: &str,
+    path: &Path,
+    file_size: u64,
+    mut on_progress: F,
+) -> Result<String>
+where
+    S: AsyncWrite + Unpin,
+    F: FnMut(u64),
+{
+    let mut file = tokio::fs::File::open(path).await?;
+    let hash = send_chunks(&mut file, stream, file_size, &mut on_progress).await?;
+    write_message(
+        stream,
+        &Message::TransferComplete(TransferComplete {
+            transfer_id: transfer_id.to_string(),
+            sha256: hash.clone(),
+        }),
+    )
+    .await?;
+    stream.flush().await?;
+    Ok(hash)
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Buffer size for a transfer. Empty files still allocate one byte so the
+/// helper can be used unconditionally; the loop simply runs zero times.
+fn buffer_len(file_size: u64) -> usize {
+    CHUNK_SIZE.min(file_size.max(1) as usize)
+}
+
+/// Hash and write `file_size` bytes from `stream` into `file`.
+///
+/// Returns the SHA-256 hex digest of the bytes received. The sender's trailer
+/// is *not* read here so the caller can fsync before accepting the checksum.
+async fn receive_chunks<S, F>(
+    stream: &mut S,
+    file_size: u64,
+    file: &mut tokio::fs::File,
+    on_progress: &mut F,
+) -> Result<String>
+where
+    S: AsyncRead + Unpin,
+    F: FnMut(u64),
+{
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    let mut buf = vec![0u8; buffer_len(file_size)];
+
+    while received < file_size {
+        let remaining = file_size - received;
+        let len = read_chunk_len(stream).await?;
+        // Reject an oversized chunk before reading it so a malicious sender
+        // cannot force us to buffer more than the declared file size.
+        if len as u64 > remaining {
+            return Err(Error::Protocol(format!(
+                "chunk exceeds declared file size ({len} > {remaining} remaining)"
+            )));
+        }
+        stream.read_exact(&mut buf[..len]).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Error::Closed
+            } else {
+                e.into()
+            }
+        })?;
+        hasher.update(&buf[..len]);
+        file.write_all(&buf[..len]).await?;
+        received += len as u64;
+        on_progress(received);
+    }
+
+    Ok(hex_digest(&hasher.finalize()))
+}
+
+/// Read the final CBOR trailer and check both id and checksum.
+async fn verify_trailer<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    transfer_id: &str,
+    local_hash: &str,
+) -> Result<()> {
+    match read_message(stream).await? {
+        Message::TransferComplete(complete) => {
+            if complete.transfer_id != transfer_id {
+                return Err(Error::Protocol("transfer trailer id mismatch".into()));
+            }
+            if complete.sha256.len() != 64 || !complete.sha256.eq_ignore_ascii_case(local_hash) {
+                return Err(Error::Protocol("sha256 checksum mismatch".into()));
+            }
+            Ok(())
+        }
+        _ => Err(Error::Protocol(
+            "expected transfer completion trailer".into(),
+        )),
+    }
+}
+
+/// Receive exactly `file_size` bytes from `stream` into `final_path`.
+///
+/// Data lands in a partial file first; it is hashed while streaming and only
+/// renamed to `final_path` after the sender's trailer hash matches. Returns
+/// the verified SHA-256 hex digest.
+pub async fn receive_file_over<S, F>(
+    stream: &mut S,
+    transfer_id: &str,
+    file_size: u64,
+    final_path: &Path,
+    mut on_progress: F,
+) -> Result<String>
+where
+    S: AsyncRead + Unpin,
+    F: FnMut(u64),
+{
+    let parent = final_path
+        .parent()
+        .ok_or_else(|| Error::Internal("destination path has no parent".into()))?;
+    tokio::fs::create_dir_all(parent).await?;
+
+    // The guard removes the hidden partial file on every early return or task
+    // abort; it is disarmed only after the atomic rename succeeds.
+    let temp_path = partial_path(final_path, transfer_id);
+    let mut guard = PartialFileGuard::new(temp_path.clone());
+    let std_file = create_partial_file(&temp_path)?;
+    let mut file = tokio::fs::File::from_std(std_file);
+
+    let local_hash = receive_chunks(stream, file_size, &mut file, &mut on_progress).await?;
+
+    // Persist the bytes before exposing the file under its final name. If we
+    // crash after rename, the file is durable; if we crash before, only a
+    // removable partial file exists.
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+
+    verify_trailer(stream, transfer_id, &local_hash).await?;
+
+    tokio::fs::rename(&temp_path, final_path).await?;
+    guard.disarm();
+    Ok(local_hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::TransferComplete;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mghub-transfer-{tag}-{}",
+            crate::util::random_device_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rejects_path_traversal_names() {
+        assert!(validate_file_name("photo.jpg").is_ok());
+        assert!(validate_file_name("").is_err());
+        assert!(validate_file_name("..").is_err());
+        assert!(validate_file_name("../secret").is_err());
+        assert!(validate_file_name("a/b").is_err());
+        assert!(validate_file_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_transfer_ids() {
+        assert!(validate_transfer_id("3f6a9b1c-2e4d-4c5f-8a7b-9c0d1e2f3a4b").is_ok());
+        assert!(validate_transfer_id("").is_err());
+        assert!(validate_transfer_id("../escape").is_err());
+        assert!(validate_transfer_id("a/b").is_err());
+        assert!(validate_transfer_id("id with spaces").is_err());
+    }
+
+    #[test]
+    fn picks_non_colliding_destination() {
+        let dir = temp_dir("pick");
+        std::fs::write(dir.join("report.txt"), b"old").unwrap();
+        let chosen = pick_destination(&dir, "report.txt", &[]);
+        assert_eq!(chosen.file_name().unwrap(), "report (1).txt");
+        let reserved = vec![chosen.clone()];
+        let next = pick_destination(&dir, "report.txt", &reserved);
+        assert_eq!(next.file_name().unwrap(), "report (2).txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn streams_file_with_checksum() {
+        let dir = temp_dir("roundtrip");
+        let source = dir.join("input.bin");
+        // More than two chunks exercises loop splitting and a short final chunk.
+        let size = CHUNK_SIZE * 2 + 1234;
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&source, &data).unwrap();
+        let dest = dir.join("received.bin");
+
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let send_path = source.clone();
+        let sender = tokio::spawn(async move {
+            send_file_over(&mut writer, "t1", &send_path, size as u64, |_| {})
+                .await
+                .unwrap()
+        });
+
+        let mut progress = Vec::new();
+        let received_hash = receive_file_over(&mut reader, "t1", size as u64, &dest, |b| {
+            progress.push(b)
+        })
+        .await
+        .unwrap();
+        let sent_hash = sender.await.unwrap();
+
+        assert_eq!(sent_hash, received_hash);
+        assert_eq!(sent_hash, sha256_hex(&data));
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert_eq!(*progress.last().unwrap(), size as u64);
+        assert!(!partial_path(&dest, "t1").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_checksum_and_cleans_partial() {
+        let dir = temp_dir("badhash");
+        let dest = dir.join("out.bin");
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            write_chunk(&mut writer, b"hello").await.unwrap();
+            let bad = "0".repeat(64);
+            write_message(
+                &mut writer,
+                &Message::TransferComplete(TransferComplete {
+                    transfer_id: "t2".into(),
+                    sha256: bad,
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let result = receive_file_over(&mut reader, "t2", 5, &dest, |_| {}).await;
+        assert!(matches!(result, Err(Error::Protocol(_))));
+        assert!(!dest.exists());
+        assert!(!partial_path(&dest, "t2").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
