@@ -249,6 +249,18 @@ fn report_changes(node: &Node, last: &NodeState, state: &NodeState, yes: bool) {
         }
     }
 
+    // Clipboard updates: keep output compact but show peer and revision.
+    if state.clipboard != last.clipboard {
+        if let Some(clipboard) = &state.clipboard {
+            println!(
+                "CLIPBOARD peer=\"{}\" revision={} bytes={}",
+                clipboard.peer_name,
+                clipboard.revision,
+                clipboard.text.len()
+            );
+        }
+    }
+
     if state.notice != last.notice {
         if let Some(notice) = &state.notice {
             println!("NOTICE {notice}");

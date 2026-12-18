@@ -64,6 +64,17 @@ pub struct TransferView {
     pub sha256: Option<String>,
 }
 
+/// Latest clipboard text accepted from a paired peer. `revision` increases on
+/// every accepted update so UIs can react even when the text repeats.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardView {
+    pub text: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub received_at: u64,
+    pub revision: u64,
+}
+
 /// The active pairing interaction, if any.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -89,6 +100,8 @@ pub struct NodeState {
     pub nearby: Vec<DeviceView>,
     /// Current/recent file transfers (active, pending or finished recently).
     pub transfers: Vec<TransferView>,
+    /// Most recent clipboard text received from a peer, if any.
+    pub clipboard: Option<ClipboardView>,
     pub pairing: Option<PairingUi>,
     /// Transient user-facing message (pairing failures etc.).
     pub notice: Option<String>,

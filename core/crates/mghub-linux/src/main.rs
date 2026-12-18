@@ -5,6 +5,7 @@
 //!
 //! Usage: `mghub [--dir PATH] [--name NAME] [--no-mdns]`
 
+mod clipboard;
 mod qr_view;
 mod transfer_actions;
 mod transfer_ui;
@@ -92,6 +93,7 @@ fn main() -> glib::ExitCode {
         }
     };
     let handle = runtime.handle().clone();
+    clipboard::start(node.clone(), handle.clone());
 
     let app = adw::Application::builder()
         .application_id("dev.mghub.Linux")

@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.mghub_ffi.ClipboardInfo
 import uniffi.mghub_ffi.HubState
 import uniffi.mghub_ffi.MghubNode
 import uniffi.mghub_ffi.StateListener
@@ -45,10 +46,13 @@ class HubService : Service() {
     private val importedTransfers = ConcurrentHashMap.newKeySet<String>()
     /** Outgoing transfer ids whose staged share file has been cleaned up. */
     private val cleanedSends = ConcurrentHashMap.newKeySet<String>()
+    /** Last clipboard revision saved/notified so repeated snapshots stay quiet. */
+    private var lastClipboardRevision: ULong = 0UL
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ClipboardNotifications.ensureChannel(this)
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
@@ -88,6 +92,7 @@ class HubService : Service() {
                 created.setListener(object : StateListener {
                     override fun onState(state: HubState) {
                         _state.value = state
+                        handleClipboardState(state)
                         importCompletedReceives(state)
                         cleanupStagedSends(state)
                     }
@@ -99,6 +104,19 @@ class HubService : Service() {
                 _error.value = t.message ?: "Could not start the hub"
             }
         }
+    }
+
+    /**
+     * Store newly received clipboard text and post a tap-to-paste notification.
+     * Copying into the system clipboard happens in the foreground activity
+     * because Android 10+ blocks background clipboard writes.
+     */
+    private fun handleClipboardState(state: HubState) {
+        val info: ClipboardInfo = state.clipboard ?: return
+        if (info.revision <= lastClipboardRevision) return
+        lastClipboardRevision = info.revision
+        ClipboardStore.save(applicationContext, info)
+        ClipboardNotifications.notifyReceived(applicationContext, info)
     }
 
     /** Stop the node and close all connections (blocking briefly only at shutdown). */

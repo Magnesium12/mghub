@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use mghub_core::state::{PairingUi, TransferDirection, TransferStatus};
+use mghub_core::trust::PERM_CLIPBOARD;
 use mghub_core::{Node, NodeConfig, NodeState};
 use tokio::sync::watch;
 
@@ -248,6 +249,83 @@ async fn sends_file_between_paired_nodes() {
     assert_eq!(std::fs::read(save_dir.join("notes.txt")).unwrap(), content);
     // No partial file left behind.
     assert!(!save_dir.join(format!(".mghub-{transfer_id}.part")).exists());
+
+    host.shutdown().await;
+    joiner.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn syncs_clipboard_only_after_peer_opts_in() {
+    let dir_a = temp_dir("clip-a");
+    let dir_b = temp_dir("clip-b");
+    let host = start_node(&dir_a, "Host").await;
+    let joiner = start_node(&dir_b, "Joiner").await;
+    let mut host_rx = host.subscribe();
+    let mut joiner_rx = joiner.subscribe();
+
+    // Pair through the QR flow.
+    let payload = host.begin_pairing().await.unwrap();
+    joiner.pair_with_payload(&payload).await.unwrap();
+    wait_until(&mut host_rx, "incoming request", |s| {
+        matches!(s.pairing, Some(PairingUi::Incoming { .. }))
+    })
+    .await;
+    host.confirm_pairing(true);
+    let host_state = wait_until(&mut host_rx, "host sees joiner online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    let joiner_state = wait_until(&mut joiner_rx, "joiner sees host online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    let _joiner_id = host_state.devices[0].id.clone();
+    let host_id = joiner_state.devices[0].id.clone();
+
+    // Clipboard is opted in per peer and defaults off: the first update is
+    // ignored by the receiver.
+    assert_eq!(host.send_clipboard("first").await.unwrap(), 1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(joiner.state().clipboard.is_none());
+
+    // Opt in on the receiver, then the next update is accepted and published.
+    joiner
+        .set_clipboard_enabled(&host_id, true)
+        .await
+        .unwrap();
+    wait_until(&mut joiner_rx, "clipboard permission saved", |s| {
+        s.devices
+            .iter()
+            .any(|d| d.id == host_id && d.permissions & PERM_CLIPBOARD != 0)
+    })
+    .await;
+    // A second permission change is idempotent.
+    joiner
+        .set_clipboard_enabled(&host_id, true)
+        .await
+        .unwrap();
+    assert_eq!(host.send_clipboard("hello from host").await.unwrap(), 1);
+
+    let state = wait_until(&mut joiner_rx, "clipboard update", |s| {
+        s.clipboard
+            .as_ref()
+            .is_some_and(|c| c.text == "hello from host" && c.revision == 1)
+    })
+    .await;
+    let clipboard = state.clipboard.unwrap();
+    assert_eq!(clipboard.peer_id, host_id);
+    assert_eq!(clipboard.peer_name, "Host");
+
+    // The 64 KiB cap is enforced before anything reaches the wire.
+    let oversized = "x".repeat(mghub_core::clipboard::MAX_CLIPBOARD_BYTES + 1);
+    assert!(host.send_clipboard(&oversized).await.is_err());
+
+    // The reverse direction remains off until the host also opts in.
+    assert_eq!(joiner.send_clipboard("reply").await.unwrap(), 1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(host.state().clipboard.is_none());
 
     host.shutdown().await;
     joiner.shutdown().await;

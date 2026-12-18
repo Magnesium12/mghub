@@ -34,6 +34,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -71,6 +72,8 @@ fun DevicesScreen(
     state: HubState?,
     banner: String?,
     onPair: () -> Unit,
+    onOpenClipboard: () -> Unit,
+    onSetClipboardEnabled: (String, Boolean) -> Unit,
     onForget: (String) -> Unit,
     onRespondTransfer: (String, Boolean) -> Unit,
     onCancelTransfer: (String) -> Unit,
@@ -80,6 +83,7 @@ fun DevicesScreen(
             TopAppBar(
                 title = { Text("mghub") },
                 actions = {
+                    TextButton(onClick = onOpenClipboard) { Text("Clipboard") }
                     TextButton(onClick = onPair) { Text("Pair device") }
                 },
             )
@@ -105,7 +109,14 @@ fun DevicesScreen(
                     item { EmptyHint("No paired devices yet. Tap “Pair device” to connect one on your network.") }
                 }
                 items(state.devices, key = { it.id }) { device ->
-                    DeviceRow(device = device, paired = true, onForget = { onForget(device.id) })
+                    DeviceRow(
+                        device = device,
+                        paired = true,
+                        onForget = { onForget(device.id) },
+                        onClipboardToggle = { enabled ->
+                            onSetClipboardEnabled(device.id, enabled)
+                        },
+                    )
                     HorizontalDivider()
                 }
 
@@ -130,7 +141,12 @@ fun DevicesScreen(
                     item { EmptyHint("Looking for other mghub devices on this network…") }
                 }
                 items(state.nearby, key = { "nearby-${it.id}" }) { device ->
-                    DeviceRow(device = device, paired = false, onForget = null)
+                    DeviceRow(
+                        device = device,
+                        paired = false,
+                        onForget = null,
+                        onClipboardToggle = null,
+                    )
                     HorizontalDivider()
                 }
 
@@ -149,7 +165,12 @@ fun DevicesScreen(
 }
 
 @Composable
-private fun DeviceRow(device: DeviceInfo, paired: Boolean, onForget: (() -> Unit)?) {
+private fun DeviceRow(
+    device: DeviceInfo,
+    paired: Boolean,
+    onForget: (() -> Unit)?,
+    onClipboardToggle: ((Boolean) -> Unit)?,
+) {
     val status = when {
         device.online && device.address != null -> "Online · ${device.address}"
         device.online -> "Online"
@@ -176,7 +197,25 @@ private fun DeviceRow(device: DeviceInfo, paired: Boolean, onForget: (() -> Unit
         },
         trailingContent = {
             if (paired && onForget != null) {
-                TextButton(onClick = onForget) { Text("Forget") }
+                Column(horizontalAlignment = Alignment.End) {
+                    if (onClipboardToggle != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Clipboard",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Switch(
+                                checked = (device.permissions and PERM_CLIPBOARD) != 0u,
+                                onCheckedChange = onClipboardToggle,
+                            )
+                        }
+                    }
+                    TextButton(onClick = onForget) { Text("Forget") }
+                }
             } else {
                 Text(
                     text = "Not paired",

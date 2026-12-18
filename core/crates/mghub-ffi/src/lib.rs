@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use mghub_core::state::{self as core_state, DeviceView, NodeState, PairingUi};
+use mghub_core::state::{self as core_state, ClipboardView, DeviceView, NodeState, PairingUi};
 use mghub_core::{Node, NodeConfig};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -181,6 +181,29 @@ impl From<&core_state::TransferView> for TransferInfo {
     }
 }
 
+/// Latest clipboard text received from a paired peer.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ClipboardInfo {
+    pub text: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub received_at: u64,
+    /// Monotonic revision; changes whenever a new clipboard update arrives.
+    pub revision: u64,
+}
+
+impl From<&ClipboardView> for ClipboardInfo {
+    fn from(v: &ClipboardView) -> Self {
+        Self {
+            text: v.text.clone(),
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            received_at: v.received_at,
+            revision: v.revision,
+        }
+    }
+}
+
 /// Complete UI state snapshot.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct HubState {
@@ -191,6 +214,7 @@ pub struct HubState {
     pub devices: Vec<DeviceInfo>,
     pub nearby: Vec<DeviceInfo>,
     pub transfers: Vec<TransferInfo>,
+    pub clipboard: Option<ClipboardInfo>,
     pub pairing: Option<PairingState>,
     pub notice: Option<String>,
 }
@@ -205,6 +229,7 @@ impl From<&NodeState> for HubState {
             devices: s.devices.iter().map(DeviceInfo::from).collect(),
             nearby: s.nearby.iter().map(DeviceInfo::from).collect(),
             transfers: s.transfers.iter().map(TransferInfo::from).collect(),
+            clipboard: s.clipboard.as_ref().map(ClipboardInfo::from),
             pairing: s.pairing.as_ref().map(PairingState::from),
             notice: s.notice.clone(),
         }
@@ -393,6 +418,26 @@ impl MghubNode {
     /// Cancel a pending or active transfer and notify the peer.
     pub fn cancel_transfer(&self, transfer_id: String) {
         self.require_node().cancel_transfer(&transfer_id);
+    }
+
+    // ----- clipboard -------------------------------------------------------
+
+    /// Broadcast clipboard text to online paired peers. Returns how many
+    /// control connections accepted it; receivers enforce their own per-peer
+    /// clipboard permission.
+    pub async fn send_clipboard(&self, text: String) -> Result<u32, MghubError> {
+        let node = self.require_node();
+        Ok(node.send_clipboard(&text).await? as u32)
+    }
+
+    /// Grant or revoke clipboard sync for one paired device.
+    pub async fn set_clipboard_enabled(
+        &self,
+        device_id: String,
+        enabled: bool,
+    ) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.set_clipboard_enabled(&device_id, enabled).await?)
     }
 
     // ----- devices / misc ---------------------------------------------------

@@ -225,6 +225,7 @@ impl Supervisor {
                 }
             }
             Message::Pong(_) | Message::Hello(_) => {}
+            Message::ClipboardText(text) => self.on_clipboard_text(&peer_id, text),
             Message::TransferOffer(offer) => self.on_transfer_offer(&peer_id, offer),
             Message::TransferResponse(response) => self.on_transfer_response(&peer_id, response),
             Message::TransferCancel(cancel) => {

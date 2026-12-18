@@ -9,7 +9,7 @@ use crate::util::{now_unix, read_json_if_exists, write_atomic};
 
 // Feature permission bits. Capabilities a peer may use on this device are
 // decided per feature; the defaults enable the everyday features and leave
-// remote lock opt-in.
+// remote lock and clipboard sync opt-in.
 pub const PERM_FILES: u32 = 1 << 0;
 pub const PERM_CLIPBOARD: u32 = 1 << 1;
 pub const PERM_NOTIFY: u32 = 1 << 2;
@@ -23,7 +23,9 @@ pub const PERM_ALL: u32 =
     PERM_FILES | PERM_CLIPBOARD | PERM_NOTIFY | PERM_LOCK | PERM_AUDIO | PERM_FIND | PERM_URL | PERM_STATUS;
 
 /// Permissions granted to a newly paired device.
-pub const PERM_DEFAULT: u32 = PERM_ALL & !PERM_LOCK;
+// Clipboard is opt-in per peer because clipboard contents are sensitive; the
+// user enables it from the device row after pairing.
+pub const PERM_DEFAULT: u32 = PERM_ALL & !(PERM_LOCK | PERM_CLIPBOARD);
 
 /// A paired device.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +85,25 @@ impl TrustStore {
         self.save()
     }
 
+    /// Grant or revoke one feature permission for a paired device. Returns
+    /// whether the bit changed so the caller can decide to republish state.
+    pub fn set_permission(&mut self, id: &str, permission: u32, enabled: bool) -> Result<bool> {
+        let Some(device) = self.devices.iter_mut().find(|d| d.id == id) else {
+            return Err(Error::InvalidInput("device is not paired".into()));
+        };
+        let before = device.permissions;
+        if enabled {
+            device.permissions |= permission;
+        } else {
+            device.permissions &= !permission;
+        }
+        if device.permissions == before {
+            return Ok(false);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
     /// Remove a device by id. Returns true if it was present.
     pub fn remove(&mut self, id: &str) -> Result<bool> {
         let before = self.devices.len();
@@ -121,6 +142,31 @@ impl TrustedDevice {
 mod tests {
     use super::*;
     use crate::util::random_device_id;
+
+    #[test]
+    fn clipboard_permission_defaults_off_and_toggles() {
+        let dir = std::env::temp_dir().join(format!("mghub-trust-{}", random_device_id()));
+        let path = dir.join("trust.json");
+        let mut store = TrustStore::load(&path).unwrap();
+        store
+            .insert(TrustedDevice::new("peer1".into(), "Phone".into(), "pin1".into()))
+            .unwrap();
+        let device = store.get_by_id("peer1").unwrap();
+        assert_eq!(device.permissions & PERM_CLIPBOARD, 0);
+        assert!(store.set_permission("peer1", PERM_CLIPBOARD, true).unwrap());
+        assert!(!store.set_permission("peer1", PERM_CLIPBOARD, true).unwrap());
+        assert_ne!(
+            TrustStore::load(&path)
+                .unwrap()
+                .get_by_id("peer1")
+                .unwrap()
+                .permissions
+                & PERM_CLIPBOARD,
+            0
+        );
+        assert!(store.set_permission("missing", PERM_CLIPBOARD, true).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn persists_and_forgets_devices() {

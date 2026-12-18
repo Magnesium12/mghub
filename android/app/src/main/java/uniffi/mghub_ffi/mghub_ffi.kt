@@ -782,7 +782,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_respond_transfer(
     ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_clipboard(
+    ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_file(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_clipboard_enabled(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_listener(
     ): Int
@@ -840,7 +844,11 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_respond_transfer(`ptr`: Long,`transferId`: RustBuffer.ByValue,`accept`: Byte,`saveDir`: RustBuffer.ByValue,
     ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_send_clipboard(`ptr`: Long,`text`: RustBuffer.ByValue,
+    ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_send_file(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_set_clipboard_enabled(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`enabled`: Byte,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_set_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1007,7 +1015,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_respond_transfer() and 0xFFFF) != 1395) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_clipboard() and 0xFFFF) != 51199) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_file() and 0xFFFF) != 42478) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_clipboard_enabled() and 0xFFFF) != 43521) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_listener() and 0xFFFF) != 44845) {
@@ -1581,10 +1595,22 @@ public interface MghubNodeInterface {
     suspend fun `respondTransfer`(`transferId`: kotlin.String, `accept`: kotlin.Boolean, `saveDir`: kotlin.String?)
     
     /**
+     * Broadcast clipboard text to online paired peers. Returns how many
+     * control connections accepted it; receivers enforce their own per-peer
+     * clipboard permission.
+     */
+    suspend fun `sendClipboard`(`text`: kotlin.String): kotlin.UInt
+    
+    /**
      * Offer a local file (`path`) to a paired, online device. Returns the new
      * transfer id; follow the `transfers` list in state for progress/result.
      */
     suspend fun `sendFile`(`deviceId`: kotlin.String, `path`: kotlin.String): kotlin.String
+    
+    /**
+     * Grant or revoke clipboard sync for one paired device.
+     */
+    suspend fun `setClipboardEnabled`(`deviceId`: kotlin.String, `enabled`: kotlin.Boolean)
     
     /**
      * Install (or replace) the state listener. The current state is delivered
@@ -1918,6 +1944,33 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
 
     
     /**
+     * Broadcast clipboard text to online paired peers. Returns how many
+     * control connections accepted it; receivers enforce their own per-peer
+     * clipboard permission.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sendClipboard`(`text`: kotlin.String) : kotlin.UInt {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_send_clipboard(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`text`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_u32(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_u32(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_u32(future) },
+        // lift function
+        { FfiConverterUInt.lift(it) },
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Offer a local file (`path`) to a paired, online device. Returns the new
      * transfer id; follow the `transfers` list in state for progress/result.
      */
@@ -1938,6 +1991,33 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
         { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterString.lift(it) },
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Grant or revoke clipboard sync for one paired device.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `setClipboardEnabled`(`deviceId`: kotlin.String, `enabled`: kotlin.Boolean) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_set_clipboard_enabled(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterBoolean.lower(`enabled`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
         // Error FFI converter
         MghubException.ErrorHandler,
     )
@@ -2365,6 +2445,65 @@ public object FfiConverterTypeStateListener: FfiConverter<StateListener, Long> {
 
 
 /**
+ * Latest clipboard text received from a paired peer.
+ */
+data class ClipboardInfo (
+    var `text`: kotlin.String
+    , 
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `receivedAt`: kotlin.ULong
+    , 
+    /**
+     * Monotonic revision; changes whenever a new clipboard update arrives.
+     */
+    var `revision`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeClipboardInfo: FfiConverterRustBuffer<ClipboardInfo> {
+    override fun read(buf: ByteBuffer): ClipboardInfo {
+        return ClipboardInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ClipboardInfo) = (
+            FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterULong.allocationSize(value.`receivedAt`) +
+            FfiConverterULong.allocationSize(value.`revision`)
+    )
+
+    override fun write(value: ClipboardInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`text`, buf)
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterULong.write(value.`receivedAt`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
+    }
+}
+
+
+
+/**
  * A device in the paired or nearby list.
  */
 data class DeviceInfo (
@@ -2453,6 +2592,8 @@ data class HubState (
     , 
     var `transfers`: List<TransferInfo>
     , 
+    var `clipboard`: ClipboardInfo?
+    , 
     var `pairing`: PairingState?
     , 
     var `notice`: kotlin.String?
@@ -2479,6 +2620,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.read(buf),
             FfiConverterSequenceTypeDeviceInfo.read(buf),
             FfiConverterSequenceTypeTransferInfo.read(buf),
+            FfiConverterOptionalTypeClipboardInfo.read(buf),
             FfiConverterOptionalTypePairingState.read(buf),
             FfiConverterOptionalString.read(buf),
         )
@@ -2492,6 +2634,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.allocationSize(value.`devices`) +
             FfiConverterSequenceTypeDeviceInfo.allocationSize(value.`nearby`) +
             FfiConverterSequenceTypeTransferInfo.allocationSize(value.`transfers`) +
+            FfiConverterOptionalTypeClipboardInfo.allocationSize(value.`clipboard`) +
             FfiConverterOptionalTypePairingState.allocationSize(value.`pairing`) +
             FfiConverterOptionalString.allocationSize(value.`notice`)
     )
@@ -2504,6 +2647,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.write(value.`devices`, buf)
             FfiConverterSequenceTypeDeviceInfo.write(value.`nearby`, buf)
             FfiConverterSequenceTypeTransferInfo.write(value.`transfers`, buf)
+            FfiConverterOptionalTypeClipboardInfo.write(value.`clipboard`, buf)
             FfiConverterOptionalTypePairingState.write(value.`pairing`, buf)
             FfiConverterOptionalString.write(value.`notice`, buf)
     }
@@ -2935,6 +3079,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeClipboardInfo: FfiConverterRustBuffer<ClipboardInfo?> {
+    override fun read(buf: ByteBuffer): ClipboardInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeClipboardInfo.read(buf)
+    }
+
+    override fun allocationSize(value: ClipboardInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeClipboardInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ClipboardInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeClipboardInfo.write(value, buf)
         }
     }
 }

@@ -1,11 +1,15 @@
 package dev.mghub.app
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +45,13 @@ class MainActivity : ComponentActivity() {
 
     /** A file shared into mghub (`ACTION_SEND`), consumed by the Compose tree. */
     private var sharedUri by mutableStateOf<Uri?>(null)
+    /** Text shared into mghub (`ACTION_SEND` `text/plain`). */
+    private var sharedText by mutableStateOf<String?>(null)
+    /** Clipboard text from a tapped notification, applied once we have focus. */
+    private var pendingClipboardCopy by mutableStateOf<String?>(null)
+    private var pendingClipboardPeer by mutableStateOf<String?>(null)
+    /** Incremented whenever a notification asks us to open the Clipboard screen. */
+    private var openClipboardRequest by mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,12 +63,19 @@ class MainActivity : ComponentActivity() {
         }
 
         handleShareIntent(intent)
+        handleClipboardIntent(intent)
 
         // The foreground service owns the node and keeps it alive in the background.
         ContextCompat.startForegroundService(this, Intent(this, HubService::class.java))
         setContent {
             MghubTheme {
-                MghubApp(sharedUri = sharedUri, onShareHandled = { sharedUri = null })
+                MghubApp(
+                    sharedUri = sharedUri,
+                    onShareHandled = { sharedUri = null },
+                    sharedText = sharedText,
+                    onTextShareHandled = { sharedText = null },
+                    openClipboardRequest = openClipboardRequest,
+                )
             }
         }
     }
@@ -65,11 +83,18 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // singleTask activity: a new share arrives while the app is already open.
+        // singleTask activity: a new share or notification tap arrives while open.
         handleShareIntent(intent)
+        handleClipboardIntent(intent)
+        if (hasWindowFocus()) applyPendingClipboardCopy()
     }
 
-    /** Extract the shared file URI from an `ACTION_SEND` intent, if present. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyPendingClipboardCopy()
+    }
+
+    /** Extract a shared file URI or plain text from an `ACTION_SEND` intent. */
     private fun handleShareIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
         val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -80,7 +105,48 @@ class MainActivity : ComponentActivity() {
         }
         if (uri != null) {
             sharedUri = uri
+            return
         }
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        if (!text.isNullOrBlank()) {
+            sharedText = text
+        }
+    }
+
+    /** Capture the clipboard payload attached to a received-clipboard notification. */
+    private fun handleClipboardIntent(intent: Intent?) {
+        val text = intent?.getStringExtra(EXTRA_CLIPBOARD_TEXT) ?: return
+        pendingClipboardCopy = text
+        pendingClipboardPeer = intent.getStringExtra(EXTRA_CLIPBOARD_PEER)
+        openClipboardRequest += 1
+        // Consume the extra so configuration changes do not copy it again.
+        intent.removeExtra(EXTRA_CLIPBOARD_TEXT)
+        intent.removeExtra(EXTRA_CLIPBOARD_PEER)
+        if (hasWindowFocus()) applyPendingClipboardCopy()
+    }
+
+    /**
+     * Tapping the clipboard notification brings the activity to the foreground;
+     * only then may Android 10+ write the system clipboard.
+     */
+    private fun applyPendingClipboardCopy() {
+        val text = pendingClipboardCopy ?: return
+        val peer = pendingClipboardPeer
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("mghub", text))
+        val message = if (peer.isNullOrBlank()) {
+            "Clipboard copied — paste anywhere"
+        } else {
+            "Clipboard from $peer copied — paste anywhere"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        pendingClipboardCopy = null
+        pendingClipboardPeer = null
+    }
+
+    companion object {
+        const val EXTRA_CLIPBOARD_TEXT = "dev.mghub.app.extra.CLIPBOARD_TEXT"
+        const val EXTRA_CLIPBOARD_PEER = "dev.mghub.app.extra.CLIPBOARD_PEER"
     }
 }
 
@@ -89,6 +155,7 @@ private sealed interface Screen {
     data object Devices : Screen
     data object Pair : Screen
     data object Scanner : Screen
+    data class Clipboard(val sharedText: String? = null) : Screen
     data class SendFile(val file: File) : Screen
 }
 
@@ -103,7 +170,13 @@ fun MghubTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-fun MghubApp(sharedUri: Uri?, onShareHandled: () -> Unit) {
+fun MghubApp(
+    sharedUri: Uri?,
+    onShareHandled: () -> Unit,
+    sharedText: String? = null,
+    onTextShareHandled: () -> Unit = {},
+    openClipboardRequest: Int = 0,
+) {
     val state by HubService.state.collectAsState()
     val serviceError by HubService.error.collectAsState()
     val context = LocalContext.current
@@ -143,6 +216,20 @@ fun MghubApp(sharedUri: Uri?, onShareHandled: () -> Unit) {
         }
     }
 
+    // Text shares open the clipboard screen with the text ready to send.
+    LaunchedEffect(sharedText) {
+        val text = sharedText ?: return@LaunchedEffect
+        onTextShareHandled()
+        screen = Screen.Clipboard(text)
+    }
+
+    // Tapping a received-clipboard notification opens the clipboard screen.
+    LaunchedEffect(openClipboardRequest) {
+        if (openClipboardRequest > 0) {
+            screen = Screen.Clipboard()
+        }
+    }
+
     // Local errors disappear on their own.
     LaunchedEffect(localError) {
         val message = localError ?: return@LaunchedEffect
@@ -172,6 +259,10 @@ fun MghubApp(sharedUri: Uri?, onShareHandled: () -> Unit) {
                 state = current,
                 banner = banner,
                 onPair = { screen = Screen.Pair },
+                onOpenClipboard = { screen = Screen.Clipboard() },
+                onSetClipboardEnabled = { id, enabled ->
+                    runAction { it.setClipboardEnabled(id, enabled) }
+                },
                 onForget = { id -> HubService.node?.forgetDevice(id) },
                 onRespondTransfer = { id, accept ->
                     runAction {
@@ -212,6 +303,32 @@ fun MghubApp(sharedUri: Uri?, onShareHandled: () -> Unit) {
                 onBack = { screen = Screen.Pair },
                 onScanned = { text -> runAction { it.pairWithPayload(text) } },
             )
+
+            is Screen.Clipboard -> {
+                ClipboardScreen(
+                    state = current,
+                    sharedText = activeScreen.sharedText,
+                    banner = banner,
+                    onBack = { screen = Screen.Devices },
+                    onSendText = { text ->
+                        runAction {
+                            val sent = it.sendClipboard(text).toInt()
+                            if (sent == 0) {
+                                localError = "No paired devices are online right now."
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    if (sent == 1) "Clipboard sent to 1 device" else "Clipboard sent to $sent devices",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                if (activeScreen.sharedText != null) {
+                                    screen = Screen.Devices
+                                }
+                            }
+                        }
+                    },
+                )
+            }
 
             is Screen.SendFile -> {
                 val file = activeScreen.file

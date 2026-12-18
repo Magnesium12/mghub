@@ -69,6 +69,13 @@ pub struct TransferCancel {
     pub transfer_id: String,
 }
 
+/// One clipboard update relayed from a paired device. The core enforces the
+/// 64 KiB cap and per-peer `PERM_CLIPBOARD`; platform adapters only apply it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardText {
+    pub text: String,
+}
+
 /// Trailer sent on the data connection after all file chunks: carries the
 /// sender's SHA-256 so the receiver can verify what it wrote.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +101,9 @@ pub enum Message {
     TransferResponse(TransferResponse),
     TransferCancel(TransferCancel),
     TransferComplete(TransferComplete),
+    /// Plain-text clipboard sync; ignored unless the receiver granted
+    /// `PERM_CLIPBOARD` to the sending peer.
+    ClipboardText(ClipboardText),
 }
 
 /// Encode and write one framed message.

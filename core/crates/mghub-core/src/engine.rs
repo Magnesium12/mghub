@@ -24,6 +24,7 @@
 //! data connections, but their state is still owned and published by this
 //! supervisor so UIs never have to combine two sources of truth.
 
+mod clipboard;
 mod file_transfer;
 
 use std::collections::HashMap;
@@ -40,6 +41,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use self::clipboard::ClipboardState;
 use self::file_transfer::{TransferOutcome, TransferStore};
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::error::{Error, Result};
@@ -193,6 +195,15 @@ enum Command {
     CancelTransfer {
         transfer_id: String,
     },
+    SendClipboard {
+        text: String,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    SetClipboardEnabled {
+        device_id: String,
+        enabled: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
     ClearNotice,
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -316,6 +327,7 @@ impl Node {
                 .collect(),
             nearby: Vec::new(),
             transfers: Vec::new(),
+            clipboard: None,
             pairing: None,
             notice: None,
         });
@@ -363,6 +375,7 @@ impl Node {
             trusted: HashMap::new(),
             discovered: HashMap::new(),
             transfers: TransferStore::new(),
+            clipboard: ClipboardState::new(),
             host_session: None,
             active_host_conn: None,
             active_join_conn: None,
@@ -474,6 +487,30 @@ impl Node {
             transfer_id: transfer_id.to_string(),
             accept,
             save_dir,
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Validate and broadcast clipboard text to all paired online peers.
+    /// Returns the number of peer connections it was queued on. Receivers
+    /// apply their own per-peer clipboard permission.
+    pub async fn send_clipboard(&self, text: &str) -> Result<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SendClipboard {
+            text: text.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Opt a paired device in or out of clipboard sync. Persisted in the
+    /// trust store and enforced for incoming clipboard messages.
+    pub async fn set_clipboard_enabled(&self, device_id: &str, enabled: bool) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SetClipboardEnabled {
+            device_id: device_id.to_string(),
+            enabled,
             reply,
         })?;
         rx.await.map_err(|_| stopped())?
@@ -687,6 +724,8 @@ struct Supervisor {
     discovered: HashMap<String, DiscoveredPeer>,
     /// File transfers (pending, active and recently finished).
     transfers: TransferStore,
+    /// Latest received clipboard text and echo-suppression state.
+    clipboard: ClipboardState,
     host_session: Option<HostSession>,
     active_host_conn: Option<u64>,
     active_join_conn: Option<u64>,
@@ -784,6 +823,7 @@ impl Supervisor {
             devices,
             nearby,
             transfers: self.transfers.views(),
+            clipboard: self.clipboard.view(),
             pairing: self.pairing_ui(),
             notice: self.notice.as_ref().map(|(msg, _)| msg.clone()),
         }
@@ -905,6 +945,18 @@ impl Supervisor {
             }
             Command::CancelTransfer { transfer_id } => {
                 self.cancel_transfer_with_reason(&transfer_id, "Cancelled", true);
+            }
+            Command::SendClipboard { text, reply } => {
+                let result = self.send_clipboard(text);
+                let _ = reply.send(result);
+            }
+            Command::SetClipboardEnabled {
+                device_id,
+                enabled,
+                reply,
+            } => {
+                let result = self.set_clipboard_enabled(&device_id, enabled);
+                let _ = reply.send(result);
             }
             Command::ClearNotice => {
                 self.notice = None;

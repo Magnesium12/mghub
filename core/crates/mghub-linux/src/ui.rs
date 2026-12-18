@@ -15,6 +15,7 @@ use gtk::glib;
 use gtk::{Align, Orientation};
 
 use mghub_core::state::{NodeState, PairingUi};
+use mghub_core::trust::PERM_CLIPBOARD;
 use mghub_core::{Node, Result as CoreResult};
 
 use crate::qr_view::QrView;
@@ -636,6 +637,13 @@ impl Ui {
                     });
                 }
                 row.add_suffix(&send);
+                row.add_suffix(&clipboard_toggle(
+                    device.id.clone(),
+                    device.permissions & PERM_CLIPBOARD != 0,
+                    self.node.clone(),
+                    self.rt.clone(),
+                    self.ui_tx.clone(),
+                ));
                 let forget = gtk::Button::with_label("Forget");
                 forget.add_css_class("flat");
                 forget.set_valign(Align::Center);
@@ -713,6 +721,40 @@ impl Ui {
             }
         });
     }
+}
+
+/// Per-peer opt-in switch for clipboard sync. The core persists the permission
+/// bit; rebuilding the row on the next state snapshot reflects the new value.
+fn clipboard_toggle(
+    device_id: String,
+    enabled: bool,
+    node: Arc<Node>,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+) -> gtk::Box {
+    let container = gtk::Box::new(Orientation::Horizontal, 6);
+    container.set_valign(Align::Center);
+    container.set_tooltip_text(Some("Allow this device to send clipboard text to this one"));
+    let label = gtk::Label::new(Some("Clipboard"));
+    label.add_css_class("caption");
+    container.append(&label);
+
+    let toggle = gtk::Switch::new();
+    toggle.set_active(enabled);
+    toggle.set_valign(Align::Center);
+    toggle.connect_state_set(move |_, state| {
+        let node = node.clone();
+        let device_id = device_id.clone();
+        let ui_tx = ui_tx.clone();
+        rt.spawn(async move {
+            if let Err(error) = node.set_clipboard_enabled(&device_id, state).await {
+                let _ = ui_tx.send(UiMessage::Error(error.to_string())).await;
+            }
+        });
+        glib::Propagation::Proceed
+    });
+    container.append(&toggle);
+    container
 }
 
 // ---------------------------------------------------------------------------

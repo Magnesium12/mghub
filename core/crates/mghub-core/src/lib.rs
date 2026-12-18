@@ -13,12 +13,14 @@
 //! * [`pairing`]   — pairing URI payload and the 6-digit short authentication string
 //! * [`qr`]        — QR matrix generation for pairing payloads
 //! * [`protocol`]  — framed CBOR control messages
+//! * [`clipboard`] — clipboard text limits shared by platform adapters
 //! * [`transfer`]  — streaming file chunks, SHA-256 checksums and safe paths
 //! * [`transport`] — TLS 1.3 streams with pinned-key peer reports
 //! * [`discovery`] — mDNS/DNS-SD presence
 //! * [`engine`]    — the supervisor actor tying everything together
 //! * [`state`]     — serializable UI state snapshot
 
+pub mod clipboard;
 pub mod discovery;
 pub mod engine;
 pub mod error;
