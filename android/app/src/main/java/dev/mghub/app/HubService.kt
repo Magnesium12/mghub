@@ -48,11 +48,18 @@ class HubService : Service() {
     private val cleanedSends = ConcurrentHashMap.newKeySet<String>()
     /** Last clipboard revision saved/notified so repeated snapshots stay quiet. */
     private var lastClipboardRevision: ULong = 0UL
+    /** Revision watermarks for one-shot remote events. */
+    private var lastNotificationRevision: ULong = 0UL
+    private var lastLockRevision: ULong = 0UL
+    private var lastFindRevision: ULong = 0UL
+    private var lastOpenUrlRevision: ULong = 0UL
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         ClipboardNotifications.ensureChannel(this)
+        LocalNotifications.ensureChannels(this)
+        FindAlerts.ensureChannel(this)
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
@@ -93,6 +100,7 @@ class HubService : Service() {
                     override fun onState(state: HubState) {
                         _state.value = state
                         handleClipboardState(state)
+                        handleFeatureState(state)
                         importCompletedReceives(state)
                         cleanupStagedSends(state)
                     }
@@ -100,6 +108,7 @@ class HubService : Service() {
                 HubService.node = created
                 _state.value = created.state()
                 _error.value = null
+                StatusReporter.start(applicationContext, scope, created)
             } catch (t: Throwable) {
                 _error.value = t.message ?: "Could not start the hub"
             }
@@ -117,6 +126,51 @@ class HubService : Service() {
         lastClipboardRevision = info.revision
         ClipboardStore.save(applicationContext, info)
         ClipboardNotifications.notifyReceived(applicationContext, info)
+    }
+
+    /**
+     * React once per revision to forwarded notifications, lock/find/URL
+     * events. Running platform adapters on the service scope keeps the state
+     * callback non-blocking.
+     */
+    private fun handleFeatureState(state: HubState) {
+        state.notification?.let { info ->
+            if (info.revision > lastNotificationRevision) {
+                lastNotificationRevision = info.revision
+                scope.launch {
+                    runCatching { LocalNotifications.notifyForwarded(applicationContext, info) }
+                }
+            }
+        }
+        state.lockRequest?.let { lock ->
+            if (lock.revision > lastLockRevision) {
+                lastLockRevision = lock.revision
+                // Global lock action should be posted from the main thread.
+                Handler(Looper.getMainLooper()).post {
+                    if (!LockAdapters.performLock(applicationContext)) {
+                        LocalNotifications.notifyLockUnavailable(applicationContext)
+                    }
+                }
+            }
+        }
+        state.findRequest?.let { find ->
+            if (find.revision > lastFindRevision) {
+                lastFindRevision = find.revision
+                scope.launch {
+                    runCatching { FindAlerts.notifyIncoming(applicationContext, find.peerName) }
+                }
+            }
+        }
+        state.openUrl?.let { request ->
+            if (request.revision > lastOpenUrlRevision) {
+                lastOpenUrlRevision = request.revision
+                scope.launch {
+                    runCatching {
+                        UrlOpener.openOrNotify(applicationContext, request.url, request.peerName)
+                    }
+                }
+            }
+        }
     }
 
     /** Stop the node and close all connections (blocking briefly only at shutdown). */

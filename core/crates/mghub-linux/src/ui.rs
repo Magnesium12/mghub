@@ -14,8 +14,10 @@ use async_channel::{Receiver, Sender};
 use gtk::glib;
 use gtk::{Align, Orientation};
 
-use mghub_core::state::{NodeState, PairingUi};
-use mghub_core::trust::PERM_CLIPBOARD;
+use mghub_core::state::{DeviceStatus, NodeState, PairingUi};
+use mghub_core::trust::{
+    PERM_CLIPBOARD, PERM_FIND, PERM_LOCK, PERM_NOTIFY, PERM_STATUS, PERM_URL,
+};
 use mghub_core::{Node, Result as CoreResult};
 
 use crate::qr_view::QrView;
@@ -62,6 +64,9 @@ pub fn build(
     let pair_btn = gtk::Button::with_label("Pair device");
     pair_btn.add_css_class("suggested-action");
     header.pack_end(&pair_btn);
+
+    let settings_btn = gtk::Button::with_label("Settings");
+    header.pack_end(&settings_btn);
 
     let banner = adw::Banner::new("");
     banner.set_revealed(false);
@@ -306,6 +311,9 @@ pub fn build(
         pairing_active: Cell::new(false),
         current_payload: RefCell::new(String::new()),
         is_core_banner: Cell::new(false),
+        find_alert: RefCell::new(None),
+        shown_find_revision: Cell::new(0),
+        shown_lock_prompt: RefCell::new(None),
     });
 
     // ----- callbacks -------------------------------------------------------
@@ -313,6 +321,15 @@ pub fn build(
         let button = ui.pair_btn.clone();
         let ui = ui.clone();
         button.connect_clicked(move |_| ui.open_pair_page());
+    }
+    {
+        let window = ui.window.clone();
+        let node = node.clone();
+        let rt = rt.clone();
+        let tx = ui_tx.clone();
+        settings_btn.connect_clicked(move |_| {
+            settings_dialog(&window, node.clone(), rt.clone(), tx.clone());
+        });
     }
     {
         let button = ui.back_btn.clone();
@@ -444,6 +461,12 @@ pub struct Ui {
     current_payload: RefCell<String>,
     /// Whether the visible banner is showing a core notice (vs. a local error).
     is_core_banner: Cell<bool>,
+    /// Active full-screen find alert window, if any.
+    find_alert: RefCell<Option<gtk::Window>>,
+    /// Highest find revision already shown.
+    shown_find_revision: Cell<u64>,
+    /// Lock prompt currently presented (peer id + timestamp key).
+    shown_lock_prompt: RefCell<Option<(String, u64)>>,
 }
 
 impl Ui {
@@ -517,6 +540,8 @@ impl Ui {
 
     fn update_state(&self, state: &NodeState) {
         self.render_devices(state);
+        self.check_find_request(state);
+        self.check_lock_prompt(state);
 
         // Banner follows state.notice; hide it when the core clears the notice,
         // but leave locally generated error banners alone.
@@ -591,6 +616,47 @@ impl Ui {
         }
     }
 
+    fn check_find_request(&self, state: &NodeState) {
+        let Some(find) = &state.find_request else {
+            return;
+        };
+        if find.revision <= self.shown_find_revision.get() {
+            return;
+        }
+        self.shown_find_revision.set(find.revision);
+        if let Some(previous) = self.find_alert.borrow_mut().take() {
+            previous.close();
+        }
+        let window = crate::find_alert::show(&self.window, &find.peer_name);
+        *self.find_alert.borrow_mut() = Some(window);
+    }
+
+    fn check_lock_prompt(&self, state: &NodeState) {
+        let Some(prompt) = &state.lock_prompt else {
+            *self.shown_lock_prompt.borrow_mut() = None;
+            return;
+        };
+        let key = (prompt.peer_id.clone(), prompt.requested_at);
+        if self.shown_lock_prompt.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        *self.shown_lock_prompt.borrow_mut() = Some(key);
+        let dialog = adw::AlertDialog::builder()
+            .title("Remote lock request")
+            .body(format!("{} wants to lock this device.", prompt.peer_name))
+            .build();
+        dialog.add_response("decline", "Decline");
+        dialog.add_response("lock", "Lock");
+        dialog.set_response_appearance("lock", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("lock"));
+        dialog.set_close_response("decline");
+        let node = self.node.clone();
+        dialog.connect_response(None, move |_, response| {
+            node.respond_lock_request(response == "lock");
+        });
+        dialog.present(Some(&self.window));
+    }
+
     fn render_devices(&self, state: &NodeState) {
         self.self_label.set_text(&format!(
             "This device: {} · listening on port {}",
@@ -606,12 +672,7 @@ impl Ui {
             self.paired_empty.set_visible(state.devices.is_empty());
             self.paired_group.set_visible(!state.devices.is_empty());
             for device in &state.devices {
-                let subtitle = match (&device.address, device.online) {
-                    (Some(addr), true) => format!("Online · {addr}"),
-                    (Some(addr), false) => format!("Offline · {addr}"),
-                    (None, true) => "Online".to_string(),
-                    (None, false) => "Offline".to_string(),
-                };
+                let subtitle = device_subtitle(device);
                 let row = adw::ActionRow::builder()
                     .title(&device.name)
                     .subtitle(&subtitle)
@@ -637,21 +698,39 @@ impl Ui {
                     });
                 }
                 row.add_suffix(&send);
-                row.add_suffix(&clipboard_toggle(
+                let permissions = gtk::Grid::new();
+                permissions.set_row_spacing(2);
+                permissions.set_column_spacing(10);
+                permissions.set_valign(Align::Center);
+                let entries = [
+                    ("Clipboard", "Allow this device to send clipboard text to this one", PERM_CLIPBOARD),
+                    ("Notify", "Allow notifications forwarded from this device", PERM_NOTIFY),
+                    ("Lock", "Allow this device to lock this one remotely", PERM_LOCK),
+                    ("Find", "Allow this device to ring/find this one", PERM_FIND),
+                    ("Links", "Allow this device to open URLs on this one", PERM_URL),
+                    ("Status", "Allow this device to share its battery/network status", PERM_STATUS),
+                ];
+                for (index, (label, tooltip, permission)) in entries.into_iter().enumerate() {
+                    let toggle = permission_toggle(
+                        label,
+                        tooltip,
+                        permission,
+                        device.id.clone(),
+                        device.permissions & permission != 0,
+                        self.node.clone(),
+                        self.rt.clone(),
+                        self.ui_tx.clone(),
+                    );
+                    permissions.attach(&toggle, (index % 2) as i32, (index / 2) as i32, 1, 1);
+                }
+                row.add_suffix(&permissions);
+                row.add_suffix(&device_actions_menu(
+                    self.window.clone(),
                     device.id.clone(),
-                    device.permissions & PERM_CLIPBOARD != 0,
                     self.node.clone(),
                     self.rt.clone(),
                     self.ui_tx.clone(),
                 ));
-                let forget = gtk::Button::with_label("Forget");
-                forget.add_css_class("flat");
-                forget.set_valign(Align::Center);
-                forget.set_tooltip_text(Some("Forget this device"));
-                let node = self.node.clone();
-                let id = device.id.clone();
-                forget.connect_clicked(move |_| node.forget_device(&id));
-                row.add_suffix(&forget);
                 let widget: gtk::Widget = row.upcast();
                 self.paired_group.add(&widget);
                 rows.push(widget);
@@ -723,9 +802,47 @@ impl Ui {
     }
 }
 
-/// Per-peer opt-in switch for clipboard sync. The core persists the permission
-/// bit; rebuilding the row on the next state snapshot reflects the new value.
-fn clipboard_toggle(
+/// Format a paired device subtitle with optional presence status.
+fn device_subtitle(device: &mghub_core::state::DeviceView) -> String {
+    let mut parts = Vec::new();
+    match (&device.address, device.online) {
+        (Some(addr), true) => parts.push(format!("Online · {addr}")),
+        (Some(addr), false) => parts.push(format!("Offline · {addr}")),
+        (None, true) => parts.push("Online".to_string()),
+        (None, false) => parts.push("Offline".to_string()),
+    }
+    if let Some(status) = &device.status {
+        let status_text = status_summary(status);
+        if !status_text.is_empty() {
+            parts.push(status_text);
+        }
+    }
+    parts.join(" · ")
+}
+
+fn status_summary(status: &DeviceStatus) -> String {
+    let mut parts = Vec::new();
+    if let Some(percent) = status.battery_percent {
+        let mut battery = format!("{percent}%");
+        if status.charging {
+            battery.push_str(" charging");
+        }
+        parts.push(battery);
+    } else if status.charging {
+        parts.push("charging".to_string());
+    }
+    if let Some(network) = &status.network {
+        parts.push(network.clone());
+    }
+    parts.join(" · ")
+}
+
+/// Per-peer opt-in permission switch. The core persists the bit; rebuilding
+/// the row on the next state snapshot reflects the new value.
+fn permission_toggle(
+    label_text: &str,
+    tooltip: &str,
+    permission: u32,
     device_id: String,
     enabled: bool,
     node: Arc<Node>,
@@ -734,8 +851,8 @@ fn clipboard_toggle(
 ) -> gtk::Box {
     let container = gtk::Box::new(Orientation::Horizontal, 6);
     container.set_valign(Align::Center);
-    container.set_tooltip_text(Some("Allow this device to send clipboard text to this one"));
-    let label = gtk::Label::new(Some("Clipboard"));
+    container.set_tooltip_text(Some(tooltip));
+    let label = gtk::Label::new(Some(label_text));
     label.add_css_class("caption");
     container.append(&label);
 
@@ -747,7 +864,7 @@ fn clipboard_toggle(
         let device_id = device_id.clone();
         let ui_tx = ui_tx.clone();
         rt.spawn(async move {
-            if let Err(error) = node.set_clipboard_enabled(&device_id, state).await {
+            if let Err(error) = node.set_permission(&device_id, permission, state).await {
                 let _ = ui_tx.send(UiMessage::Error(error.to_string())).await;
             }
         });
@@ -755,6 +872,392 @@ fn clipboard_toggle(
     });
     container.append(&toggle);
     container
+}
+
+/// Overflow menu with per-device actions: lock, ring, open URL and forget.
+fn device_actions_menu(
+    window: adw::ApplicationWindow,
+    device_id: String,
+    node: Arc<Node>,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+) -> gtk::MenuButton {
+    let button = gtk::MenuButton::new();
+    button.set_icon_name("open-menu-symbolic");
+    button.set_valign(Align::Center);
+    button.set_tooltip_text(Some("Device actions"));
+
+    let popover = gtk::Popover::new();
+    let menu = gtk::Box::new(Orientation::Vertical, 4);
+    menu.set_margin_top(6);
+    menu.set_margin_bottom(6);
+    menu.set_margin_start(6);
+    menu.set_margin_end(6);
+
+    let lock = gtk::Button::with_label("Lock device");
+    lock.add_css_class("flat");
+    {
+        let window = window.clone();
+        let node = node.clone();
+        let id = device_id.clone();
+        let rt = rt.clone();
+        let tx = ui_tx.clone();
+        let popover = popover.clone();
+        lock.connect_clicked(move |_| {
+            popover.popdown();
+            lock_dialog(&window, &id, node.clone(), rt.clone(), tx.clone());
+        });
+    }
+    menu.append(&lock);
+
+    let ring = gtk::Button::with_label("Ring device");
+    ring.add_css_class("flat");
+    {
+        let node = node.clone();
+        let id = device_id.clone();
+        let rt = rt.clone();
+        let tx = ui_tx.clone();
+        let popover = popover.clone();
+        ring.connect_clicked(move |_| {
+            popover.popdown();
+            let node = node.clone();
+            let id = id.clone();
+            let tx = tx.clone();
+            rt.spawn(async move {
+                if let Err(error) = node.send_find(&id).await {
+                    let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                }
+            });
+        });
+    }
+    menu.append(&ring);
+
+    let open_url = gtk::Button::with_label("Open URL…");
+    open_url.add_css_class("flat");
+    {
+        let window = window.clone();
+        let node = node.clone();
+        let id = device_id.clone();
+        let rt = rt.clone();
+        let tx = ui_tx.clone();
+        let popover = popover.clone();
+        open_url.connect_clicked(move |_| {
+            popover.popdown();
+            open_url_dialog(&window, &id, node.clone(), rt.clone(), tx.clone());
+        });
+    }
+    menu.append(&open_url);
+
+    let forget = gtk::Button::with_label("Forget device");
+    forget.add_css_class("flat");
+    forget.add_css_class("destructive-action");
+    {
+        let node = node.clone();
+        let id = device_id.clone();
+        let popover = popover.clone();
+        forget.connect_clicked(move |_| {
+            popover.popdown();
+            node.forget_device(&id);
+        });
+    }
+    menu.append(&forget);
+
+    popover.set_child(Some(&menu));
+    button.set_popover(Some(&popover));
+    button
+}
+
+/// Small URL entry dialog used by the device actions menu.
+fn open_url_dialog(
+    parent: &adw::ApplicationWindow,
+    device_id: &str,
+    node: Arc<Node>,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+) {
+    let dialog = gtk::Window::builder()
+        .title("Open URL on device")
+        .modal(true)
+        .default_width(360)
+        .build();
+    dialog.set_transient_for(Some(parent));
+    let content = gtk::Box::new(Orientation::Vertical, 12);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some("https://example.com"));
+    entry.set_activates_default(true);
+    content.append(&entry);
+    let buttons = gtk::Box::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let open = gtk::Button::with_label("Open");
+    open.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&open);
+    content.append(&buttons);
+    dialog.set_child(Some(&content));
+
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| dialog.close());
+    }
+    {
+        let dialog = dialog.clone();
+        let id = device_id.to_string();
+        let entry = entry.clone();
+        open.connect_clicked(move |_| {
+            let url = entry.text().trim().to_string();
+            if url.is_empty() {
+                return;
+            }
+            dialog.close();
+            let node = node.clone();
+            let id = id.clone();
+            let tx = ui_tx.clone();
+            rt.spawn(async move {
+                if let Err(error) = node.send_url(&id, &url).await {
+                    let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                }
+            });
+        });
+    }
+    dialog.present();
+    entry.grab_focus();
+}
+
+/// Optional PIN prompt for remote lock.
+fn lock_dialog(
+    parent: &adw::ApplicationWindow,
+    device_id: &str,
+    node: Arc<Node>,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+) {
+    let dialog = gtk::Window::builder()
+        .title("Lock device")
+        .modal(true)
+        .default_width(340)
+        .build();
+    dialog.set_transient_for(Some(parent));
+    let content = gtk::Box::new(Orientation::Vertical, 12);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    let hint = gtk::Label::new(Some(
+        "Enter the device PIN if one is set on the target device.",
+    ));
+    hint.set_wrap(true);
+    hint.set_halign(Align::Start);
+    hint.add_css_class("dim-label");
+    content.append(&hint);
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some("PIN (optional)"));
+    entry.set_input_purpose(gtk::InputPurpose::Digits);
+    entry.set_activates_default(true);
+    content.append(&entry);
+    let buttons = gtk::Box::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let confirm = gtk::Button::with_label("Lock");
+    confirm.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&confirm);
+    content.append(&buttons);
+    dialog.set_child(Some(&content));
+
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| dialog.close());
+    }
+    {
+        let dialog = dialog.clone();
+        let id = device_id.to_string();
+        let entry = entry.clone();
+        confirm.connect_clicked(move |_| {
+            let pin = entry.text().trim().to_string();
+            dialog.close();
+            let node = node.clone();
+            let id = id.clone();
+            let tx = ui_tx.clone();
+            rt.spawn(async move {
+                let pin = if pin.is_empty() { None } else { Some(pin.as_str()) };
+                if let Err(error) = node.send_lock(&id, pin).await {
+                    let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                }
+            });
+        });
+    }
+    dialog.present();
+    entry.grab_focus();
+}
+
+/// Local hub settings: lock confirmation/PIN and sender-side app filter.
+fn settings_dialog(
+    parent: &adw::ApplicationWindow,
+    node: Arc<Node>,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+) {
+    let state = node.state();
+    let dialog = gtk::Window::builder()
+        .title("Hub settings")
+        .modal(true)
+        .default_width(400)
+        .default_height(460)
+        .build();
+    dialog.set_transient_for(Some(parent));
+    let content = gtk::Box::new(Orientation::Vertical, 12);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+
+    let lock_title = gtk::Label::new(Some("Remote lock policy for this device"));
+    lock_title.set_halign(Align::Start);
+    lock_title.add_css_class("heading");
+    content.append(&lock_title);
+
+    let confirm = gtk::CheckButton::with_label("Ask before locking");
+    confirm.set_active(state.lock_requires_confirmation);
+    {
+        let node = node.clone();
+        let tx = ui_tx.clone();
+        let rt_handle = rt.clone();
+        confirm.connect_toggled(move |button| {
+            let enabled = button.is_active();
+            let node = node.clone();
+            let tx = tx.clone();
+            rt_handle.spawn(async move {
+                if let Err(error) = node.set_lock_requires_confirmation(enabled).await {
+                    let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                }
+            });
+        });
+    }
+    content.append(&confirm);
+
+    let pin_hint = gtk::Label::new(Some(if state.has_lock_pin {
+        "A lock PIN is set on this device."
+    } else {
+        "No lock PIN is set (any paired device with Lock permission can lock this device)."
+    }));
+    pin_hint.set_wrap(true);
+    pin_hint.set_halign(Align::Start);
+    pin_hint.add_css_class("dim-label");
+    pin_hint.add_css_class("caption");
+    content.append(&pin_hint);
+
+    let pin_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let pin_entry = gtk::Entry::new();
+    pin_entry.set_placeholder_text(Some("Lock PIN"));
+    pin_entry.set_hexpand(true);
+    let pin_set = gtk::Button::with_label("Set");
+    let pin_clear = gtk::Button::with_label("Clear");
+    pin_row.append(&pin_entry);
+    pin_row.append(&pin_set);
+    pin_row.append(&pin_clear);
+    content.append(&pin_row);
+    {
+        let node = node.clone();
+        let tx = ui_tx.clone();
+        let entry = pin_entry.clone();
+        let rt_handle = rt.clone();
+        pin_set.connect_clicked(move |_| {
+            let pin = entry.text().trim().to_string();
+            if pin.is_empty() {
+                return;
+            }
+            let node = node.clone();
+            let tx = tx.clone();
+            rt_handle.spawn(async move {
+                if let Err(error) = node.set_lock_pin(Some(&pin)).await {
+                    let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                }
+            });
+        });
+    }
+    {
+        let node = node.clone();
+        let tx = ui_tx.clone();
+        let rt_handle = rt.clone();
+        pin_clear.connect_clicked(move |_| {
+            let node = node.clone();
+            let tx = tx.clone();
+            rt_handle.spawn(async move {
+                if let Err(error) = node.set_lock_pin(None).await {
+                    let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                }
+            });
+        });
+    }
+
+    let sep = gtk::Separator::new(Orientation::Horizontal);
+    content.append(&sep);
+
+    let filter_title = gtk::Label::new(Some("Blocked notification apps (sender-side filter)"));
+    filter_title.set_halign(Align::Start);
+    filter_title.add_css_class("heading");
+    content.append(&filter_title);
+
+    let blocked_text = if state.blocked_notification_apps.is_empty() {
+        "No apps blocked.".to_string()
+    } else {
+        state.blocked_notification_apps.join(", ")
+    };
+    let blocked_label = gtk::Label::new(Some(&blocked_text));
+    blocked_label.set_wrap(true);
+    blocked_label.set_halign(Align::Start);
+    blocked_label.add_css_class("dim-label");
+    blocked_label.add_css_class("caption");
+    content.append(&blocked_label);
+
+    let app_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let app_entry = gtk::Entry::new();
+    app_entry.set_placeholder_text(Some("App package / id"));
+    app_entry.set_hexpand(true);
+    let block_btn = gtk::Button::with_label("Block");
+    let unblock_btn = gtk::Button::with_label("Unblock");
+    app_row.append(&app_entry);
+    app_row.append(&block_btn);
+    app_row.append(&unblock_btn);
+    content.append(&app_row);
+    for (button, blocked) in [(&block_btn, true), (&unblock_btn, false)] {
+        let node = node.clone();
+        let tx = ui_tx.clone();
+        let entry = app_entry.clone();
+        let rt_handle = rt.clone();
+        button.connect_clicked(move |_| {
+            let app = entry.text().trim().to_string();
+            if app.is_empty() {
+                return;
+            }
+            let node = node.clone();
+            let tx = tx.clone();
+            rt_handle.spawn(async move {
+                if let Err(error) = node.set_notification_app_blocked(&app, blocked).await {
+                    let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                }
+            });
+        });
+    }
+
+    let close = gtk::Button::with_label("Done");
+    close.set_halign(Align::End);
+    {
+        let dialog = dialog.clone();
+        close.connect_clicked(move |_| dialog.close());
+    }
+    content.append(&close);
+
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_child(Some(&content));
+    dialog.set_child(Some(&scroll));
+    dialog.present();
 }
 
 // ---------------------------------------------------------------------------
@@ -797,6 +1300,10 @@ fn install_css() {
             font-weight: 800;
             letter-spacing: 10px;
             padding-left: 10px;
+        }
+        .find-alert {
+            background-color: #1b1b1f;
+            color: #ffffff;
         }
         "#,
     );

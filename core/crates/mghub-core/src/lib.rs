@@ -14,20 +14,26 @@
 //! * [`qr`]        — QR matrix generation for pairing payloads
 //! * [`protocol`]  — framed CBOR control messages
 //! * [`clipboard`] — clipboard text limits shared by platform adapters
+//! * [`notification`] — notification payload limits shared by adapters
+//! * [`actions`]   — remote lock/find/open-URL input validation
+//! * [`settings`]  — persisted local feature settings (filters, lock pin)
 //! * [`transfer`]  — streaming file chunks, SHA-256 checksums and safe paths
 //! * [`transport`] — TLS 1.3 streams with pinned-key peer reports
 //! * [`discovery`] — mDNS/DNS-SD presence
 //! * [`engine`]    — the supervisor actor tying everything together
 //! * [`state`]     — serializable UI state snapshot
 
+pub mod actions;
 pub mod clipboard;
 pub mod discovery;
 pub mod engine;
 pub mod error;
 pub mod identity;
+pub mod notification;
 pub mod pairing;
 pub mod protocol;
 pub mod qr;
+pub mod settings;
 pub mod state;
 pub mod transfer;
 pub mod transport;
@@ -36,5 +42,5 @@ pub mod util;
 
 pub use engine::{Node, NodeConfig};
 pub use error::{Error, Result};
-pub use state::{DeviceView, NodeState, PairingUi};
+pub use state::{DeviceStatus, DeviceView, NodeState, PairingUi};
 pub use trust::TrustedDevice;

@@ -24,8 +24,11 @@
 //! data connections, but their state is still owned and published by this
 //! supervisor so UIs never have to combine two sources of truth.
 
+mod actions;
 mod clipboard;
 mod file_transfer;
+mod notifications;
+mod status;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -41,8 +44,11 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use self::actions::ActionState;
 use self::clipboard::ClipboardState;
 use self::file_transfer::{TransferOutcome, TransferStore};
+use self::notifications::NotificationState;
+use self::status::StatusState;
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::error::{Error, Result};
 use crate::identity::DeviceIdentity;
@@ -50,9 +56,10 @@ use crate::pairing::{derive_sas, new_nonce, PairingPayload};
 use crate::protocol::{
     read_message, write_message, Hello, Message, PairChallenge, PairRequest, PROTOCOL_VERSION,
 };
-use crate::state::{DeviceView, NodeState, PairingUi};
+use crate::settings::SettingsStore;
+use crate::state::{DeviceStatus, DeviceView, NodeState, PairingUi};
 use crate::transport::{self, SecureConnection};
-use crate::trust::{TrustStore, TrustedDevice};
+use crate::trust::{TrustStore, TrustedDevice, PERM_ALL};
 use crate::util::now_unix;
 
 /// How long a host waits for a joiner after showing its code.
@@ -204,6 +211,53 @@ enum Command {
         enabled: bool,
         reply: oneshot::Sender<Result<()>>,
     },
+    SetPermission {
+        device_id: String,
+        permission: u32,
+        enabled: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SendNotification {
+        app: String,
+        app_name: String,
+        title: String,
+        body: String,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    SetNotificationAppBlocked {
+        app: String,
+        blocked: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SendLock {
+        device_id: String,
+        pin: Option<String>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    RespondLockRequest {
+        accept: bool,
+    },
+    SetLockPin {
+        pin: Option<String>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetLockRequiresConfirmation {
+        enabled: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SendFind {
+        device_id: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SendUrl {
+        device_id: String,
+        url: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetLocalStatus {
+        status: Option<DeviceStatus>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     ClearNotice,
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -261,6 +315,8 @@ struct TrustedConn {
     /// Peer's listening port from its `Hello`, used to dial dedicated streams.
     listen_port: u16,
     name: String,
+    /// Latest battery/network status reported by the peer while connected.
+    status: Option<DeviceStatus>,
     last_seen: Instant,
 }
 
@@ -299,6 +355,7 @@ impl Node {
             &config.device_name,
         )?);
         let trust = TrustStore::load(&config.data_dir.join("trust.json"))?;
+        let settings = SettingsStore::load(&config.data_dir.join("settings.json"))?;
 
         let acceptor = TlsAcceptor::from(Arc::new(identity.server_config()?));
         let client_config = Arc::new(identity.client_config()?);
@@ -323,11 +380,21 @@ impl Node {
                     port: 0,
                     paired: true,
                     permissions: d.permissions,
+                    status: None,
                 })
                 .collect(),
             nearby: Vec::new(),
             transfers: Vec::new(),
             clipboard: None,
+            notification: None,
+            lock_prompt: None,
+            lock_request: None,
+            find_request: None,
+            open_url: None,
+            self_status: None,
+            blocked_notification_apps: settings.blocked_notification_apps().to_vec(),
+            lock_requires_confirmation: settings.lock_requires_confirmation(),
+            has_lock_pin: settings.lock_pin().is_some(),
             pairing: None,
             notice: None,
         });
@@ -366,6 +433,7 @@ impl Node {
         let supervisor = Supervisor {
             identity,
             trust,
+            settings,
             data_dir,
             listen_port,
             state_tx,
@@ -376,6 +444,9 @@ impl Node {
             discovered: HashMap::new(),
             transfers: TransferStore::new(),
             clipboard: ClipboardState::new(),
+            notifications: NotificationState::new(),
+            status: StatusState::new(),
+            actions: ActionState::new(),
             host_session: None,
             active_host_conn: None,
             active_join_conn: None,
@@ -513,6 +584,118 @@ impl Node {
             enabled,
             reply,
         })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Grant or revoke any known feature permission for one paired device.
+    pub async fn set_permission(
+        &self,
+        device_id: &str,
+        permission: u32,
+        enabled: bool,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SetPermission {
+            device_id: device_id.to_string(),
+            permission,
+            enabled,
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    // ----- notifications ---------------------------------------------------
+
+    /// Validate, filter and broadcast a notification to paired online peers.
+    pub async fn send_notification(
+        &self,
+        app: &str,
+        app_name: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SendNotification {
+            app: app.to_string(),
+            app_name: app_name.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Block or unblock a sender-side app identifier from forwarding.
+    pub async fn set_notification_app_blocked(&self, app: &str, blocked: bool) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SetNotificationAppBlocked {
+            app: app.to_string(),
+            blocked,
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    // ----- remote lock / find / open URL ----------------------------------
+
+    /// Ask a paired online device to lock its screen, optionally with its PIN.
+    pub async fn send_lock(&self, device_id: &str, pin: Option<&str>) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SendLock {
+            device_id: device_id.to_string(),
+            pin: pin.map(str::to_string),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Approve or decline a remote lock waiting for local confirmation.
+    pub fn respond_lock_request(&self, accept: bool) {
+        let _ = self.cmd_tx.send(Command::RespondLockRequest { accept });
+    }
+
+    /// Configure the optional PIN required for incoming remote lock commands.
+    pub async fn set_lock_pin(&self, pin: Option<&str>) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SetLockPin {
+            pin: pin.map(str::to_string),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Require local confirmation before executing an incoming remote lock.
+    pub async fn set_lock_requires_confirmation(&self, enabled: bool) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SetLockRequiresConfirmation { enabled, reply })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Ask a paired online device to ring / show a full-screen alert.
+    pub async fn send_find(&self, device_id: &str) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SendFind {
+            device_id: device_id.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Ask a paired online device to open an HTTP(S) URL.
+    pub async fn send_url(&self, device_id: &str, url: &str) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SendUrl {
+            device_id: device_id.to_string(),
+            url: url.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Publish this device's battery/network status to online paired peers.
+    pub async fn set_local_status(&self, status: Option<DeviceStatus>) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::SetLocalStatus { status, reply })?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -710,6 +893,8 @@ fn spawn_dial(
 struct Supervisor {
     identity: Arc<DeviceIdentity>,
     trust: TrustStore,
+    /// Persisted local settings (notification filter, remote lock policy).
+    settings: SettingsStore,
     /// Node data directory (default destination for received files).
     data_dir: PathBuf,
     listen_port: u16,
@@ -726,6 +911,12 @@ struct Supervisor {
     transfers: TransferStore,
     /// Latest received clipboard text and echo-suppression state.
     clipboard: ClipboardState,
+    /// Latest accepted notification and revision.
+    notifications: NotificationState,
+    /// Local presence status and last-pushed snapshot.
+    status: StatusState,
+    /// Incoming/approved lock, find and open-URL events.
+    actions: ActionState,
     host_session: Option<HostSession>,
     active_host_conn: Option<u64>,
     active_join_conn: Option<u64>,
@@ -794,6 +985,7 @@ impl Supervisor {
                     port: discovered.map(|p| p.port).unwrap_or(0),
                     paired: true,
                     permissions: d.permissions,
+                    status: conn.and_then(|c| c.status.clone()),
                 }
             })
             .collect();
@@ -811,6 +1003,7 @@ impl Supervisor {
                 port: p.port,
                 paired: false,
                 permissions: 0,
+                status: None,
             })
             .collect();
         nearby.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -824,6 +1017,15 @@ impl Supervisor {
             nearby,
             transfers: self.transfers.views(),
             clipboard: self.clipboard.view(),
+            notification: self.notifications.view(),
+            lock_prompt: self.actions.lock_prompt(),
+            lock_request: self.actions.lock_request(),
+            find_request: self.actions.find_request(),
+            open_url: self.actions.open_url(),
+            self_status: self.status.local_view(),
+            blocked_notification_apps: self.settings.blocked_notification_apps().to_vec(),
+            lock_requires_confirmation: self.settings.lock_requires_confirmation(),
+            has_lock_pin: self.settings.lock_pin().is_some(),
             pairing: self.pairing_ui(),
             notice: self.notice.as_ref().map(|(msg, _)| msg.clone()),
         }
@@ -885,6 +1087,53 @@ impl Supervisor {
     fn warn(&mut self, message: impl Into<String>) {
         self.notice = Some((message.into(), Instant::now() + NOTICE_TTL));
         self.publish();
+    }
+
+    // ----- shared command helpers -----------------------------------------
+
+    /// Send one message to every currently connected trusted peer. Returns
+    /// how many control connections accepted it.
+    pub(super) fn broadcast_to_trusted(&self, message: &Message) -> usize {
+        let mut sent = 0usize;
+        for conn in self.trusted.values() {
+            if conn.tx.send(message.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// Queue one message on a specific online trusted peer.
+    pub(super) fn send_to_trusted(&self, device_id: &str, message: &Message) -> Result<()> {
+        let Some(conn) = self.trusted.get(device_id) else {
+            return Err(Error::InvalidInput("device is not online".into()));
+        };
+        conn.tx
+            .send(message.clone())
+            .map_err(|_| Error::Internal("control connection is closed".into()))
+    }
+
+    /// Whether the peer's live trust record grants `permission` on this device.
+    pub(super) fn peer_has_permission(&self, peer_id: &str, permission: u32) -> bool {
+        self.trust
+            .get_by_id(peer_id)
+            .is_some_and(|record| record.permissions & permission != 0)
+    }
+
+    /// Grant/revoke one known permission bit, persisted in the trust store.
+    pub(super) fn set_permission(
+        &mut self,
+        device_id: &str,
+        permission: u32,
+        enabled: bool,
+    ) -> Result<()> {
+        if permission == 0 || permission & !PERM_ALL != 0 {
+            return Err(Error::InvalidInput("unknown permission".into()));
+        }
+        if self.trust.set_permission(device_id, permission, enabled)? {
+            self.publish();
+        }
+        Ok(())
     }
 
     // ----- commands --------------------------------------------------------
@@ -956,6 +1205,62 @@ impl Supervisor {
                 reply,
             } => {
                 let result = self.set_clipboard_enabled(&device_id, enabled);
+                let _ = reply.send(result);
+            }
+            Command::SetPermission {
+                device_id,
+                permission,
+                enabled,
+                reply,
+            } => {
+                let result = self.set_permission(&device_id, permission, enabled);
+                let _ = reply.send(result);
+            }
+            Command::SendNotification {
+                app,
+                app_name,
+                title,
+                body,
+                reply,
+            } => {
+                let result = self.send_notification(app, app_name, title, body);
+                let _ = reply.send(result);
+            }
+            Command::SetNotificationAppBlocked { app, blocked, reply } => {
+                let result = self.set_notification_app_blocked(&app, blocked);
+                let _ = reply.send(result);
+            }
+            Command::SendLock {
+                device_id,
+                pin,
+                reply,
+            } => {
+                let result = self.send_lock(&device_id, pin);
+                let _ = reply.send(result);
+            }
+            Command::RespondLockRequest { accept } => self.respond_lock_request(accept),
+            Command::SetLockPin { pin, reply } => {
+                let result = self.set_lock_pin(pin);
+                let _ = reply.send(result);
+            }
+            Command::SetLockRequiresConfirmation { enabled, reply } => {
+                let result = self.set_lock_requires_confirmation(enabled);
+                let _ = reply.send(result);
+            }
+            Command::SendFind { device_id, reply } => {
+                let result = self.send_find(&device_id);
+                let _ = reply.send(result);
+            }
+            Command::SendUrl {
+                device_id,
+                url,
+                reply,
+            } => {
+                let result = self.send_url(&device_id, &url);
+                let _ = reply.send(result);
+            }
+            Command::SetLocalStatus { status, reply } => {
+                let result = self.set_local_status(status);
                 let _ = reply.send(result);
             }
             Command::ClearNotice => {
@@ -1343,6 +1648,34 @@ impl Supervisor {
         self.publish();
     }
 
+    /// Dispatch a control message arriving on an authenticated peer connection.
+    fn handle_trusted_message(&mut self, peer_id: String, msg: Message) {
+        match msg {
+            Message::Ping(value) => {
+                if let Some(conn) = self.trusted.get(&peer_id) {
+                    let _ = conn.tx.send(Message::Pong(value));
+                }
+            }
+            Message::Pong(_) | Message::Hello(_) => {}
+            Message::ClipboardText(text) => self.on_clipboard_text(&peer_id, text),
+            Message::NotificationPosted(notification) => {
+                self.on_notification_posted(&peer_id, notification)
+            }
+            Message::LockCommand(command) => self.on_lock_command(&peer_id, command),
+            Message::FindDevice => self.on_find_device(&peer_id),
+            Message::OpenUrl(request) => self.on_open_url(&peer_id, request),
+            Message::StatusUpdate(status) => self.on_status_update(&peer_id, status),
+            Message::TransferOffer(offer) => self.on_transfer_offer(&peer_id, offer),
+            Message::TransferResponse(response) => self.on_transfer_response(&peer_id, response),
+            Message::TransferCancel(cancel) => {
+                self.cancel_transfer_with_reason(&cancel.transfer_id, "Cancelled by peer", false);
+            }
+            // Data-stream-only or pairing messages never belong on an
+            // established trusted control connection.
+            other => tracing::debug!("control message from {peer_id} ignored: {other:?}"),
+        }
+    }
+
     /// Process one message on a non-trusted connection.
     /// Returns `Some(conn)` to keep it pending, `None` if it was promoted or closed.
     fn handle_pending_message(&mut self, mut conn: PendingConn, msg: Message) -> Option<PendingConn> {
@@ -1698,11 +2031,16 @@ impl Supervisor {
                 addr,
                 listen_port,
                 name: peer_name.to_string(),
+                status: None,
                 last_seen: Instant::now(),
             },
         );
         drop(old); // closes the connection it replaced, if any
         self.dial_attempts.remove(peer_id);
+        // Presence: send our latest status as soon as the peer reconnects.
+        if let (Some(status), Some(conn)) = (self.status.local_view(), self.trusted.get(peer_id)) {
+            let _ = conn.tx.send(Message::StatusUpdate(status));
+        }
     }
 
     // ----- periodic maintenance --------------------------------------------

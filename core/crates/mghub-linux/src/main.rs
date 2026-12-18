@@ -6,10 +6,15 @@
 //! Usage: `mghub [--dir PATH] [--name NAME] [--no-mdns]`
 
 mod clipboard;
+mod find_alert;
+mod lock;
+mod notifications;
 mod qr_view;
+mod status;
 mod transfer_actions;
 mod transfer_ui;
 mod ui;
+mod urls;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -94,6 +99,10 @@ fn main() -> glib::ExitCode {
     };
     let handle = runtime.handle().clone();
     clipboard::start(node.clone(), handle.clone());
+    notifications::start(node.clone(), handle.clone());
+    lock::start(node.clone(), handle.clone());
+    urls::start(node.clone(), handle.clone());
+    status::start(node.clone(), handle.clone());
 
     let app = adw::Application::builder()
         .application_id("dev.mghub.Linux")

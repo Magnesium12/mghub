@@ -10,7 +10,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use mghub_core::state::{self as core_state, ClipboardView, DeviceView, NodeState, PairingUi};
+use mghub_core::state::{
+    self as core_state, ClipboardView, DeviceStatus, DeviceView, FindRequestView,
+    LockPromptView, LockRequestView, NodeState, NotificationView, OpenUrlView, PairingUi,
+};
 use mghub_core::{Node, NodeConfig};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -37,6 +40,24 @@ impl From<mghub_core::Error> for MghubError {
     }
 }
 
+/// Battery/charging/network status reported by a peer or this device.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct DeviceStatusInfo {
+    pub battery_percent: Option<u8>,
+    pub charging: bool,
+    pub network: Option<String>,
+}
+
+impl From<&DeviceStatus> for DeviceStatusInfo {
+    fn from(v: &DeviceStatus) -> Self {
+        Self {
+            battery_percent: v.battery_percent,
+            charging: v.charging,
+            network: v.network.clone(),
+        }
+    }
+}
+
 /// A device in the paired or nearby list.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct DeviceInfo {
@@ -48,6 +69,7 @@ pub struct DeviceInfo {
     pub port: u16,
     pub paired: bool,
     pub permissions: u32,
+    pub status: Option<DeviceStatusInfo>,
 }
 
 impl From<&DeviceView> for DeviceInfo {
@@ -61,6 +83,7 @@ impl From<&DeviceView> for DeviceInfo {
             port: v.port,
             paired: v.paired,
             permissions: v.permissions,
+            status: v.status.as_ref().map(DeviceStatusInfo::from),
         }
     }
 }
@@ -204,6 +227,114 @@ impl From<&ClipboardView> for ClipboardInfo {
     }
 }
 
+/// A notification forwarded by a paired peer.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct NotificationInfo {
+    pub revision: u64,
+    pub app: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub received_at: u64,
+}
+
+impl From<&NotificationView> for NotificationInfo {
+    fn from(v: &NotificationView) -> Self {
+        Self {
+            revision: v.revision,
+            app: v.app.clone(),
+            app_name: v.app_name.clone(),
+            title: v.title.clone(),
+            body: v.body.clone(),
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            received_at: v.received_at,
+        }
+    }
+}
+
+/// Remote lock waiting for local user confirmation.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct LockPromptInfo {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub requested_at: u64,
+}
+
+impl From<&LockPromptView> for LockPromptInfo {
+    fn from(v: &LockPromptView) -> Self {
+        Self {
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            requested_at: v.requested_at,
+        }
+    }
+}
+
+/// Approved remote-lock event for the platform adapter.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct LockRequestInfo {
+    pub revision: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub requested_at: u64,
+}
+
+impl From<&LockRequestView> for LockRequestInfo {
+    fn from(v: &LockRequestView) -> Self {
+        Self {
+            revision: v.revision,
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            requested_at: v.requested_at,
+        }
+    }
+}
+
+/// Find/ring request from a paired peer.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FindRequestInfo {
+    pub revision: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub requested_at: u64,
+}
+
+impl From<&FindRequestView> for FindRequestInfo {
+    fn from(v: &FindRequestView) -> Self {
+        Self {
+            revision: v.revision,
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            requested_at: v.requested_at,
+        }
+    }
+}
+
+/// Open-URL request from a paired peer.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct OpenUrlInfo {
+    pub revision: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub url: String,
+    pub received_at: u64,
+}
+
+impl From<&OpenUrlView> for OpenUrlInfo {
+    fn from(v: &OpenUrlView) -> Self {
+        Self {
+            revision: v.revision,
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            url: v.url.clone(),
+            received_at: v.received_at,
+        }
+    }
+}
+
 /// Complete UI state snapshot.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct HubState {
@@ -215,6 +346,15 @@ pub struct HubState {
     pub nearby: Vec<DeviceInfo>,
     pub transfers: Vec<TransferInfo>,
     pub clipboard: Option<ClipboardInfo>,
+    pub notification: Option<NotificationInfo>,
+    pub lock_prompt: Option<LockPromptInfo>,
+    pub lock_request: Option<LockRequestInfo>,
+    pub find_request: Option<FindRequestInfo>,
+    pub open_url: Option<OpenUrlInfo>,
+    pub self_status: Option<DeviceStatusInfo>,
+    pub blocked_notification_apps: Vec<String>,
+    pub lock_requires_confirmation: bool,
+    pub has_lock_pin: bool,
     pub pairing: Option<PairingState>,
     pub notice: Option<String>,
 }
@@ -230,6 +370,15 @@ impl From<&NodeState> for HubState {
             nearby: s.nearby.iter().map(DeviceInfo::from).collect(),
             transfers: s.transfers.iter().map(TransferInfo::from).collect(),
             clipboard: s.clipboard.as_ref().map(ClipboardInfo::from),
+            notification: s.notification.as_ref().map(NotificationInfo::from),
+            lock_prompt: s.lock_prompt.as_ref().map(LockPromptInfo::from),
+            lock_request: s.lock_request.as_ref().map(LockRequestInfo::from),
+            find_request: s.find_request.as_ref().map(FindRequestInfo::from),
+            open_url: s.open_url.as_ref().map(OpenUrlInfo::from),
+            self_status: s.self_status.as_ref().map(DeviceStatusInfo::from),
+            blocked_notification_apps: s.blocked_notification_apps.clone(),
+            lock_requires_confirmation: s.lock_requires_confirmation,
+            has_lock_pin: s.has_lock_pin,
             pairing: s.pairing.as_ref().map(PairingState::from),
             notice: s.notice.clone(),
         }
@@ -438,6 +587,102 @@ impl MghubNode {
     ) -> Result<(), MghubError> {
         let node = self.require_node();
         Ok(node.set_clipboard_enabled(&device_id, enabled).await?)
+    }
+
+    // ----- notifications ---------------------------------------------------
+
+    /// Broadcast a notification through the core's per-app filter and per-peer
+    /// permission gating. Returns how many peer connections accepted it.
+    pub async fn send_notification(
+        &self,
+        app: String,
+        app_name: String,
+        title: String,
+        body: String,
+    ) -> Result<u32, MghubError> {
+        let node = self.require_node();
+        Ok(node
+            .send_notification(&app, &app_name, &title, &body)
+            .await? as u32)
+    }
+
+    /// Block or unblock a sender-side app identifier from notification forwarding.
+    pub async fn set_notification_app_blocked(
+        &self,
+        app: String,
+        blocked: bool,
+    ) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.set_notification_app_blocked(&app, blocked).await?)
+    }
+
+    // ----- remote actions / presence --------------------------------------
+
+    /// Ask a paired online device to lock its screen (optional target PIN).
+    pub async fn send_lock(
+        &self,
+        device_id: String,
+        pin: Option<String>,
+    ) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.send_lock(&device_id, pin.as_deref()).await?)
+    }
+
+    /// Approve or decline a remote lock waiting for local confirmation.
+    pub fn respond_lock_request(&self, accept: bool) {
+        self.require_node().respond_lock_request(accept);
+    }
+
+    /// Configure the optional PIN required for incoming remote lock commands.
+    pub async fn set_lock_pin(&self, pin: Option<String>) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.set_lock_pin(pin.as_deref()).await?)
+    }
+
+    /// Require local confirmation before executing incoming remote lock.
+    pub async fn set_lock_requires_confirmation(&self, enabled: bool) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.set_lock_requires_confirmation(enabled).await?)
+    }
+
+    /// Ask a paired online device to ring / show a full-screen alert.
+    pub async fn send_find(&self, device_id: String) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.send_find(&device_id).await?)
+    }
+
+    /// Ask a paired online device to open an HTTP(S) URL.
+    pub async fn send_url(&self, device_id: String, url: String) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.send_url(&device_id, &url).await?)
+    }
+
+    /// Push this device's battery/charging/network status to online peers.
+    pub async fn set_local_status(
+        &self,
+        battery_percent: Option<u8>,
+        charging: bool,
+        network: Option<String>,
+    ) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node
+            .set_local_status(Some(DeviceStatus {
+                battery_percent,
+                charging,
+                network,
+            }))
+            .await?)
+    }
+
+    /// Grant or revoke any known per-feature permission for one paired device.
+    pub async fn set_permission(
+        &self,
+        device_id: String,
+        permission: u32,
+        enabled: bool,
+    ) -> Result<(), MghubError> {
+        let node = self.require_node();
+        Ok(node.set_permission(&device_id, permission, enabled).await?)
     }
 
     // ----- devices / misc ---------------------------------------------------

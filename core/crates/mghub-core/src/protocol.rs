@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::error::{Error, Result};
+use crate::state::DeviceStatus;
 
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -76,6 +77,29 @@ pub struct ClipboardText {
     pub text: String,
 }
 
+/// A notification forwarded from a paired device. `app` is the stable
+/// package/app identifier used by the sender's per-app filter; `app_name` is
+/// the display label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPosted {
+    pub app: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Remote lock command, optionally carrying the target's configured PIN.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockCommand {
+    pub pin: Option<String>,
+}
+
+/// Ask the target device to open a validated HTTP(S) URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenUrl {
+    pub url: String,
+}
+
 /// Trailer sent on the data connection after all file chunks: carries the
 /// sender's SHA-256 so the receiver can verify what it wrote.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +128,16 @@ pub enum Message {
     /// Plain-text clipboard sync; ignored unless the receiver granted
     /// `PERM_CLIPBOARD` to the sending peer.
     ClipboardText(ClipboardText),
+    /// Notification forwarded from a paired peer, gated by `PERM_NOTIFY`.
+    NotificationPosted(NotificationPosted),
+    /// Remote lock request, gated by `PERM_LOCK`.
+    LockCommand(LockCommand),
+    /// Find/ring request, gated by `PERM_FIND`.
+    FindDevice,
+    /// Open URL request, gated by `PERM_URL`.
+    OpenUrl(OpenUrl),
+    /// Presence update carrying battery/network status, gated by `PERM_STATUS`.
+    StatusUpdate(DeviceStatus),
 }
 
 /// Encode and write one framed message.

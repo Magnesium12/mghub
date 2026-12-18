@@ -261,6 +261,53 @@ fn report_changes(node: &Node, last: &NodeState, state: &NodeState, yes: bool) {
         }
     }
 
+    // Forwarded notifications.
+    if state.notification != last.notification {
+        if let Some(notification) = &state.notification {
+            println!(
+                "NOTIFICATION peer=\"{}\" app=\"{}\" title=\"{}\" body=\"{}\"",
+                notification.peer_name,
+                notification.app_name,
+                notification.title.replace('\n', " "),
+                notification.body.replace('\n', " ")
+            );
+        }
+    }
+
+    // Remote actions and presence status.
+    if state.lock_request != last.lock_request {
+        if let Some(lock) = &state.lock_request {
+            println!("LOCK peer=\"{}\" revision={}", lock.peer_name, lock.revision);
+        }
+    }
+    if state.find_request != last.find_request {
+        if let Some(find) = &state.find_request {
+            println!("FIND peer=\"{}\" revision={}", find.peer_name, find.revision);
+        }
+    }
+    if state.open_url != last.open_url {
+        if let Some(url) = &state.open_url {
+            println!("OPEN_URL peer=\"{}\" url=\"{}\"", url.peer_name, url.url);
+        }
+    }
+    for device in &state.devices {
+        let previous = last.devices.iter().find(|d| d.id == device.id);
+        if previous.map(|d| &d.status) != Some(&device.status) {
+            if let Some(status) = &device.status {
+                println!(
+                    "STATUS id={} battery={} charging={} network=\"{}\"",
+                    device.id,
+                    status
+                        .battery_percent
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    status.charging,
+                    status.network.as_deref().unwrap_or("?")
+                );
+            }
+        }
+    }
+
     if state.notice != last.notice {
         if let Some(notice) = &state.notice {
             println!("NOTICE {notice}");

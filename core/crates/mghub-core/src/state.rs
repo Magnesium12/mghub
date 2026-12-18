@@ -3,6 +3,16 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Battery/charging/network snapshot pushed by a peer in presence updates.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceStatus {
+    /// Battery percentage, 0–100, when the device reports a battery.
+    pub battery_percent: Option<u8>,
+    pub charging: bool,
+    /// Short label such as `wifi`, `ethernet`, `cellular` or `offline`.
+    pub network: Option<String>,
+}
+
 /// A device shown in the UI — either a paired device or a nearby unpaired one.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceView {
@@ -16,6 +26,8 @@ pub struct DeviceView {
     /// True for devices in the trust store, false for discovered strangers.
     pub paired: bool,
     pub permissions: u32,
+    /// Latest presence status received while the peer is connected.
+    pub status: Option<DeviceStatus>,
 }
 
 /// Direction of a file transfer relative to this device.
@@ -75,6 +87,58 @@ pub struct ClipboardView {
     pub revision: u64,
 }
 
+/// A notification forwarded by a paired peer.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationView {
+    /// Monotonic revision; changes on every accepted notification.
+    pub revision: u64,
+    /// Package/app identifier used by the sender's per-app filter.
+    pub app: String,
+    /// Human-readable application label for display.
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub received_at: u64,
+}
+
+/// A pending remote-lock command waiting for local confirmation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockPromptView {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub requested_at: u64,
+}
+
+/// An approved remote-lock command for the platform adapter to execute.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockRequestView {
+    pub revision: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub requested_at: u64,
+}
+
+/// A find/ring request from a paired peer.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FindRequestView {
+    pub revision: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub requested_at: u64,
+}
+
+/// A URL a peer asked this device to open.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenUrlView {
+    pub revision: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub url: String,
+    pub received_at: u64,
+}
+
 /// The active pairing interaction, if any.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -102,6 +166,24 @@ pub struct NodeState {
     pub transfers: Vec<TransferView>,
     /// Most recent clipboard text received from a peer, if any.
     pub clipboard: Option<ClipboardView>,
+    /// Most recent notification forwarded by a peer, if any.
+    pub notification: Option<NotificationView>,
+    /// Remote lock waiting for the local user's confirmation, if enabled.
+    pub lock_prompt: Option<LockPromptView>,
+    /// Most recent approved remote lock command.
+    pub lock_request: Option<LockRequestView>,
+    /// Most recent find/ring request.
+    pub find_request: Option<FindRequestView>,
+    /// Most recent URL open request.
+    pub open_url: Option<OpenUrlView>,
+    /// This device's own status as last pushed to peers.
+    pub self_status: Option<DeviceStatus>,
+    /// App identifiers blocked from notification forwarding on this device.
+    pub blocked_notification_apps: Vec<String>,
+    /// True when incoming remote-lock commands require local confirmation.
+    pub lock_requires_confirmation: bool,
+    /// True when this device requires a PIN for incoming remote-lock commands.
+    pub has_lock_pin: bool,
     pub pairing: Option<PairingUi>,
     /// Transient user-facing message (pairing failures etc.).
     pub notice: Option<String>,

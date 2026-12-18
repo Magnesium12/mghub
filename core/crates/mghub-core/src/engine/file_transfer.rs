@@ -216,27 +216,7 @@ impl Supervisor {
 
     // ----- incoming messages ----------------------------------------------
 
-    /// Control messages arriving on an authenticated peer connection.
-    pub(super) fn handle_trusted_message(&mut self, peer_id: String, msg: Message) {
-        match msg {
-            Message::Ping(value) => {
-                if let Some(conn) = self.trusted.get(&peer_id) {
-                    let _ = conn.tx.send(Message::Pong(value));
-                }
-            }
-            Message::Pong(_) | Message::Hello(_) => {}
-            Message::ClipboardText(text) => self.on_clipboard_text(&peer_id, text),
-            Message::TransferOffer(offer) => self.on_transfer_offer(&peer_id, offer),
-            Message::TransferResponse(response) => self.on_transfer_response(&peer_id, response),
-            Message::TransferCancel(cancel) => {
-                self.cancel_transfer_with_reason(&cancel.transfer_id, "Cancelled by peer", false);
-            }
-            // Data-stream-only messages never belong on the control connection.
-            other => tracing::debug!("control message from {peer_id} ignored: {other:?}"),
-        }
-    }
-
-    fn on_transfer_offer(&mut self, peer_id: &str, offer: TransferOffer) {
+    pub(super) fn on_transfer_offer(&mut self, peer_id: &str, offer: TransferOffer) {
         let Some(control) = self.peer_control(peer_id).ok() else {
             return;
         };
@@ -285,7 +265,7 @@ impl Supervisor {
         None
     }
 
-    fn on_transfer_response(&mut self, peer_id: &str, response: TransferResponse) {
+    pub(super) fn on_transfer_response(&mut self, peer_id: &str, response: TransferResponse) {
         if !self.is_pending_outgoing(&response.transfer_id, peer_id) {
             tracing::debug!("ignoring transfer response for {}", response.transfer_id);
             return;

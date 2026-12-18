@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use mghub_core::state::{PairingUi, TransferDirection, TransferStatus};
-use mghub_core::trust::PERM_CLIPBOARD;
+use mghub_core::state::{DeviceStatus, PairingUi, TransferDirection, TransferStatus};
+use mghub_core::trust::{PERM_CLIPBOARD, PERM_LOCK, PERM_NOTIFY};
 use mghub_core::{Node, NodeConfig, NodeState};
 use tokio::sync::watch;
 
@@ -369,4 +369,283 @@ async fn rejected_pairing_leaves_no_trust() {
     joiner.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+
+struct PairedNodes {
+    dir_a: std::path::PathBuf,
+    dir_b: std::path::PathBuf,
+    host: Node,
+    joiner: Node,
+    joiner_rx: watch::Receiver<NodeState>,
+    /// Joiner's device id as seen by the host.
+    joiner_id: String,
+    /// Host's device id as seen by the joiner.
+    host_id: String,
+}
+
+async fn pair_nodes(tag: &str) -> PairedNodes {
+    let dir_a = temp_dir(&format!("{tag}-a"));
+    let dir_b = temp_dir(&format!("{tag}-b"));
+    let host = start_node(&dir_a, "Host").await;
+    let joiner = start_node(&dir_b, "Joiner").await;
+    let mut host_rx = host.subscribe();
+    let mut joiner_rx = joiner.subscribe();
+
+    let payload = host.begin_pairing().await.unwrap();
+    joiner.pair_with_payload(&payload).await.unwrap();
+    wait_until(&mut host_rx, "incoming request", |s| {
+        matches!(s.pairing, Some(PairingUi::Incoming { .. }))
+    })
+    .await;
+    host.confirm_pairing(true);
+    let host_state = wait_until(&mut host_rx, "host sees joiner online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    let joiner_state = wait_until(&mut joiner_rx, "joiner sees host online", |s| {
+        s.devices.len() == 1 && s.devices[0].online
+    })
+    .await;
+    PairedNodes {
+        dir_a,
+        dir_b,
+        host,
+        joiner,
+        joiner_rx,
+        joiner_id: host_state.devices[0].id.clone(),
+        host_id: joiner_state.devices[0].id.clone(),
+    }
+}
+
+async fn shutdown_pair(pair: PairedNodes) {
+    pair.host.shutdown().await;
+    pair.joiner.shutdown().await;
+    let _ = std::fs::remove_dir_all(&pair.dir_a);
+    let _ = std::fs::remove_dir_all(&pair.dir_b);
+}
+
+#[tokio::test]
+async fn forwards_notifications_with_app_filter_and_permission() {
+    let mut pair = pair_nodes("notify").await;
+
+    assert_eq!(
+        pair.host
+            .send_notification("com.example.chat", "Chat", "Alice", "Hello")
+            .await
+            .unwrap(),
+        1
+    );
+    let state = wait_until(&mut pair.joiner_rx, "forwarded notification", |s| {
+        s.notification
+            .as_ref()
+            .is_some_and(|n| n.revision == 1 && n.title == "Alice" && n.body == "Hello")
+    })
+    .await;
+    let note = state.notification.unwrap();
+    assert_eq!(note.app, "com.example.chat");
+    assert_eq!(note.app_name, "Chat");
+    assert_eq!(note.peer_name, "Host");
+
+    // Sender-side per-app filter suppresses the send before it reaches a peer.
+    pair.host
+        .set_notification_app_blocked("com.example.chat", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        pair.host
+            .send_notification("com.example.chat", "Chat", "Alice", "Filtered")
+            .await
+            .unwrap(),
+        0
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(pair.joiner.state().notification.unwrap().revision, 1);
+    pair.host
+        .set_notification_app_blocked("com.example.chat", false)
+        .await
+        .unwrap();
+
+    // Receiver permission is enforced live: revoke, send, re-enable.
+    pair.joiner
+        .set_permission(&pair.host_id, PERM_NOTIFY, false)
+        .await
+        .unwrap();
+    wait_until(&mut pair.joiner_rx, "notify permission revoked", |s| {
+        s.devices
+            .iter()
+            .any(|d| d.id == pair.host_id && d.permissions & PERM_NOTIFY == 0)
+    })
+    .await;
+    assert_eq!(
+        pair.host
+            .send_notification("com.example.chat", "Chat", "Alice", "Ignored")
+            .await
+            .unwrap(),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(pair.joiner.state().notification.unwrap().revision, 1);
+    pair.joiner
+        .set_permission(&pair.host_id, PERM_NOTIFY, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        pair.host
+            .send_notification("com.example.chat", "Chat", "Alice", "Again")
+            .await
+            .unwrap(),
+        1
+    );
+    wait_until(&mut pair.joiner_rx, "second notification", |s| {
+        s.notification
+            .as_ref()
+            .is_some_and(|n| n.revision == 2 && n.body == "Again")
+    })
+    .await;
+
+    // Oversized payloads are rejected before reaching the wire.
+    assert!(pair
+        .host
+        .send_notification(
+            "com.example.chat",
+            "Chat",
+            "Alice",
+            &"x".repeat(mghub_core::notification::MAX_BODY_BYTES + 1)
+        )
+        .await
+        .is_err());
+
+    shutdown_pair(pair).await;
+}
+
+#[tokio::test]
+async fn handles_status_lock_find_and_open_url_actions() {
+    let mut pair = pair_nodes("actions").await;
+
+    // Presence status is broadcast and reflected on the peer's device row.
+    let status = DeviceStatus {
+        battery_percent: Some(77),
+        charging: true,
+        network: Some("wifi".into()),
+    };
+    pair.host.set_local_status(Some(status.clone())).await.unwrap();
+    wait_until(&mut pair.joiner_rx, "peer status", |s| {
+        s.devices
+            .iter()
+            .any(|d| d.id == pair.host_id && d.status.as_ref() == Some(&status))
+    })
+    .await;
+    assert_eq!(pair.host.state().self_status, Some(status));
+
+    // Open URL validation and delivery.
+    pair.host
+        .send_url(&pair.joiner_id, "https://example.com/path?q=1")
+        .await
+        .unwrap();
+    let state = wait_until(&mut pair.joiner_rx, "open url", |s| {
+        s.open_url
+            .as_ref()
+            .is_some_and(|u| u.url == "https://example.com/path?q=1" && u.revision == 1)
+    })
+    .await;
+    assert_eq!(state.open_url.unwrap().peer_name, "Host");
+    assert!(pair
+        .host
+        .send_url(&pair.joiner_id, "javascript:alert(1)")
+        .await
+        .is_err());
+
+    // Find/ring request.
+    pair.host.send_find(&pair.joiner_id).await.unwrap();
+    wait_until(&mut pair.joiner_rx, "find request", |s| {
+        s.find_request
+            .as_ref()
+            .is_some_and(|f| f.revision == 1 && f.peer_id == pair.host_id)
+    })
+    .await;
+
+    // Lock permission defaults off; enabling lets the command through.
+    assert_eq!(
+        pair.joiner.state().devices[0].permissions & PERM_LOCK,
+        0
+    );
+    pair.host.send_lock(&pair.joiner_id, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(pair.joiner.state().lock_request.is_none());
+
+    pair.joiner
+        .set_permission(&pair.host_id, PERM_LOCK, true)
+        .await
+        .unwrap();
+    wait_until(&mut pair.joiner_rx, "lock permission granted", |s| {
+        s.devices
+            .iter()
+            .any(|d| d.id == pair.host_id && d.permissions & PERM_LOCK != 0)
+    })
+    .await;
+    pair.host.send_lock(&pair.joiner_id, None).await.unwrap();
+    wait_until(&mut pair.joiner_rx, "lock requested", |s| {
+        s.lock_request
+            .as_ref()
+            .is_some_and(|l| l.revision == 1 && l.peer_id == pair.host_id)
+    })
+    .await;
+
+    // Optional target PIN rejects mismatches and accepts the configured PIN.
+    pair.joiner.set_lock_pin(Some("4821")).await.unwrap();
+    pair.host
+        .send_lock(&pair.joiner_id, Some("0000"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(pair.joiner.state().lock_request.unwrap().revision, 1);
+    pair.host
+        .send_lock(&pair.joiner_id, Some("4821"))
+        .await
+        .unwrap();
+    wait_until(&mut pair.joiner_rx, "lock with pin", |s| {
+        s.lock_request
+            .as_ref()
+            .is_some_and(|l| l.revision == 2)
+    })
+    .await;
+
+    // Optional local confirmation gates execution behind a prompt.
+    pair.joiner
+        .set_lock_requires_confirmation(true)
+        .await
+        .unwrap();
+    pair.host
+        .send_lock(&pair.joiner_id, Some("4821"))
+        .await
+        .unwrap();
+    wait_until(&mut pair.joiner_rx, "lock confirmation prompt", |s| {
+        s.lock_prompt.is_some()
+    })
+    .await;
+    pair.joiner.respond_lock_request(false);
+    wait_until(&mut pair.joiner_rx, "lock prompt declined", |s| {
+        s.lock_prompt.is_none()
+    })
+    .await;
+    assert_eq!(pair.joiner.state().lock_request.unwrap().revision, 2);
+
+    pair.host
+        .send_lock(&pair.joiner_id, Some("4821"))
+        .await
+        .unwrap();
+    wait_until(&mut pair.joiner_rx, "second lock prompt", |s| {
+        s.lock_prompt.is_some()
+    })
+    .await;
+    pair.joiner.respond_lock_request(true);
+    wait_until(&mut pair.joiner_rx, "lock confirmed", |s| {
+        s.lock_request
+            .as_ref()
+            .is_some_and(|l| l.revision == 3)
+    })
+    .await;
+
+    shutdown_pair(pair).await;
 }

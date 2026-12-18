@@ -17,5 +17,6 @@ tokio.workspace = true
 async-channel = "2"
 arboard.workspace = true
 base64.workspace = true
+zbus.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

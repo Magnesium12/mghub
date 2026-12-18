@@ -35,8 +35,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import uniffi.mghub_ffi.HubState
 
-/** Permission bit in [uniffi.mghub_ffi.DeviceInfo.permissions]. */
-internal val PERM_CLIPBOARD: UInt = 1u shl 1
 
 /**
  * Clipboard hub: shows the latest text received from a peer, lets the user

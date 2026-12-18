@@ -14,9 +14,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -64,6 +68,7 @@ class MainActivity : ComponentActivity() {
 
         handleShareIntent(intent)
         handleClipboardIntent(intent)
+        handleFeatureIntent(intent)
 
         // The foreground service owns the node and keeps it alive in the background.
         ContextCompat.startForegroundService(this, Intent(this, HubService::class.java))
@@ -86,6 +91,7 @@ class MainActivity : ComponentActivity() {
         // singleTask activity: a new share or notification tap arrives while open.
         handleShareIntent(intent)
         handleClipboardIntent(intent)
+        handleFeatureIntent(intent)
         if (hasWindowFocus()) applyPendingClipboardCopy()
     }
 
@@ -110,6 +116,23 @@ class MainActivity : ComponentActivity() {
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         if (!text.isNullOrBlank()) {
             sharedText = text
+        }
+    }
+
+    /** Handle notification taps for lock-accessibility setup, find alerts and URLs. */
+    private fun handleFeatureIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_ACCESSIBILITY, false)) {
+            intent.removeExtra(EXTRA_OPEN_ACCESSIBILITY)
+            LockAdapters.openAccessibilitySettings(this)
+        }
+        intent.getStringExtra(EXTRA_FIND_PEER)?.let { peer ->
+            intent.removeExtra(EXTRA_FIND_PEER)
+            FindAlerts.trigger(this, peer)
+        }
+        intent.getStringExtra(EXTRA_OPEN_URL)?.let { url ->
+            intent.removeExtra(EXTRA_OPEN_URL)
+            UrlOpener.openOrNotify(this, url, "")
         }
     }
 
@@ -147,6 +170,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_CLIPBOARD_TEXT = "dev.mghub.app.extra.CLIPBOARD_TEXT"
         const val EXTRA_CLIPBOARD_PEER = "dev.mghub.app.extra.CLIPBOARD_PEER"
+        const val EXTRA_FIND_PEER = "dev.mghub.app.extra.FIND_PEER"
+        const val EXTRA_OPEN_URL = "dev.mghub.app.extra.OPEN_URL"
+        const val EXTRA_OPEN_ACCESSIBILITY = "dev.mghub.app.extra.OPEN_ACCESSIBILITY"
     }
 }
 
@@ -179,6 +205,7 @@ fun MghubApp(
 ) {
     val state by HubService.state.collectAsState()
     val serviceError by HubService.error.collectAsState()
+    val findPeer by FindAlerts.activePeer.collectAsState()
     val context = LocalContext.current
     var screen by remember { mutableStateOf<Screen>(Screen.Devices) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -254,14 +281,27 @@ fun MghubApp(
     val activeScreen = screen
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Box(modifier = Modifier.fillMaxSize()) {
         when (activeScreen) {
             Screen.Devices -> DevicesScreen(
                 state = current,
                 banner = banner,
                 onPair = { screen = Screen.Pair },
                 onOpenClipboard = { screen = Screen.Clipboard() },
-                onSetClipboardEnabled = { id, enabled ->
-                    runAction { it.setClipboardEnabled(id, enabled) }
+                onSetPermission = { id, permission, enabled ->
+                    runAction { it.setPermission(id, permission, enabled) }
+                },
+                onLock = { id, pin ->
+                    runAction { it.sendLock(id, pin?.takeIf { value -> value.isNotBlank() }) }
+                },
+                onFind = { id -> runAction { it.sendFind(id) } },
+                onOpenUrl = { id, url -> runAction { it.sendUrl(id, url) } },
+                onSetNotificationAppBlocked = { app, blocked ->
+                    runAction { it.setNotificationAppBlocked(app, blocked) }
+                },
+                onSetLockPin = { pin -> runAction { it.setLockPin(pin) } },
+                onSetLockRequiresConfirmation = { enabled ->
+                    runAction { it.setLockRequiresConfirmation(enabled) }
                 },
                 onForget = { id -> HubService.node?.forgetDevice(id) },
                 onRespondTransfer = { id, accept ->
@@ -345,6 +385,31 @@ fun MghubApp(
                     },
                 )
             }
+        }
+
+        // Incoming remote-lock confirmation prompt.
+        current?.lockPrompt?.let { prompt ->
+            AlertDialog(
+                onDismissRequest = { HubService.node?.respondLockRequest(false) },
+                title = { Text("Remote lock request") },
+                text = { Text("${prompt.peerName} wants to lock this device.") },
+                confirmButton = {
+                    TextButton(onClick = { HubService.node?.respondLockRequest(true) }) {
+                        Text("Lock")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { HubService.node?.respondLockRequest(false) }) {
+                        Text("Decline")
+                    }
+                },
+            )
+        }
+
+        // Full-screen find alert overlay above the normal UI.
+        if (findPeer != null) {
+            FindAlertOverlay(peerName = findPeer!!, onStop = { FindAlerts.stop() })
+        }
         }
     }
 }

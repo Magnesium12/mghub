@@ -1,10 +1,13 @@
 package dev.mghub.app
 
+import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -73,17 +77,33 @@ fun DevicesScreen(
     banner: String?,
     onPair: () -> Unit,
     onOpenClipboard: () -> Unit,
-    onSetClipboardEnabled: (String, Boolean) -> Unit,
+    onSetPermission: (String, UInt, Boolean) -> Unit,
+    onLock: (String, String?) -> Unit,
+    onFind: (String) -> Unit,
+    onOpenUrl: (String, String) -> Unit,
+    onSetNotificationAppBlocked: (String, Boolean) -> Unit,
+    onSetLockPin: (String?) -> Unit,
+    onSetLockRequiresConfirmation: (Boolean) -> Unit,
     onForget: (String) -> Unit,
     onRespondTransfer: (String, Boolean) -> Unit,
     onCancelTransfer: (String) -> Unit,
 ) {
+    var lockTarget by remember { mutableStateOf<DeviceInfo?>(null) }
+    var lockPin by remember { mutableStateOf("") }
+    var urlTarget by remember { mutableStateOf<DeviceInfo?>(null) }
+    var urlText by remember { mutableStateOf("") }
+    var showSettings by remember { mutableStateOf(false) }
+    var settingsPin by remember { mutableStateOf("") }
+    var settingsApp by remember { mutableStateOf("") }
+    val context = LocalContext.current
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("mghub") },
                 actions = {
                     TextButton(onClick = onOpenClipboard) { Text("Clipboard") }
+                    TextButton(onClick = { showSettings = true }) { Text("Settings") }
                     TextButton(onClick = onPair) { Text("Pair device") }
                 },
             )
@@ -113,8 +133,17 @@ fun DevicesScreen(
                         device = device,
                         paired = true,
                         onForget = { onForget(device.id) },
-                        onClipboardToggle = { enabled ->
-                            onSetClipboardEnabled(device.id, enabled)
+                        onSetPermission = { permission, enabled ->
+                            onSetPermission(device.id, permission, enabled)
+                        },
+                        onLock = {
+                            lockPin = ""
+                            lockTarget = device
+                        },
+                        onFind = { onFind(device.id) },
+                        onOpenUrl = {
+                            urlText = ""
+                            urlTarget = device
                         },
                     )
                     HorizontalDivider()
@@ -145,7 +174,10 @@ fun DevicesScreen(
                         device = device,
                         paired = false,
                         onForget = null,
-                        onClipboardToggle = null,
+                        onSetPermission = null,
+                        onLock = null,
+                        onFind = null,
+                        onOpenUrl = null,
                     )
                     HorizontalDivider()
                 }
@@ -162,6 +194,220 @@ fun DevicesScreen(
             }
         }
     }
+
+    lockTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = {
+                lockTarget = null
+                lockPin = ""
+            },
+            title = { Text("Lock ${target.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter the device PIN if one is set on the target device.")
+                    OutlinedTextField(
+                        value = lockPin,
+                        onValueChange = { lockPin = it },
+                        singleLine = true,
+                        label = { Text("PIN (optional)") },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = target.id
+                    val pin = lockPin.trim().ifEmpty { null }
+                    lockTarget = null
+                    lockPin = ""
+                    onLock(id, pin)
+                }) { Text("Lock") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    lockTarget = null
+                    lockPin = ""
+                }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showSettings && state != null) {
+        AlertDialog(
+            onDismissRequest = { showSettings = false },
+            title = { Text("Hub settings") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Remote lock policy for this device",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Ask before locking",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = state.lockRequiresConfirmation,
+                            onCheckedChange = onSetLockRequiresConfirmation,
+                        )
+                    }
+                    Text(
+                        text = if (state.hasLockPin) {
+                            "A lock PIN is set on this device."
+                        } else {
+                            "No lock PIN is set (any paired device with Lock permission can lock this device)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = settingsPin,
+                            onValueChange = { settingsPin = it },
+                            singleLine = true,
+                            label = { Text("Lock PIN") },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                val pin = settingsPin.trim()
+                                if (pin.isNotEmpty()) {
+                                    onSetLockPin(pin)
+                                    settingsPin = ""
+                                }
+                            },
+                            enabled = settingsPin.isNotBlank(),
+                        ) { Text("Set") }
+                        if (state.hasLockPin) {
+                            TextButton(onClick = { onSetLockPin(null) }) { Text("Clear") }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "Blocked notification apps (sender-side filter)",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    if (state.blockedNotificationApps.isEmpty()) {
+                        Text(
+                            text = "No apps blocked.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    state.blockedNotificationApps.forEach { app ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = app,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { onSetNotificationAppBlocked(app, false) }) {
+                                Text("Unblock")
+                            }
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = settingsApp,
+                            onValueChange = { settingsApp = it },
+                            singleLine = true,
+                            label = { Text("App package / id") },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                val app = settingsApp.trim()
+                                if (app.isNotEmpty()) {
+                                    onSetNotificationAppBlocked(app, true)
+                                    settingsApp = ""
+                                }
+                            },
+                            enabled = settingsApp.isNotBlank(),
+                        ) { Text("Block") }
+                    }
+
+                    HorizontalDivider()
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+                                    )
+                                }
+                            },
+                        ) { Text("Notification access") }
+                        OutlinedButton(
+                            onClick = { LockAdapters.openAccessibilitySettings(context) },
+                        ) { Text("Lock access") }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSettings = false }) { Text("Done") }
+            },
+        )
+    }
+
+    urlTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = {
+                urlTarget = null
+                urlText = ""
+            },
+            title = { Text("Open URL on ${target.name}") },
+            text = {
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = { urlText = it },
+                    singleLine = true,
+                    label = { Text("URL") },
+                    placeholder = { Text("https://example.com") },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = target.id
+                        val url = urlText.trim()
+                        urlTarget = null
+                        urlText = ""
+                        if (url.isNotEmpty()) onOpenUrl(id, url)
+                    },
+                    enabled = urlText.isNotBlank(),
+                ) { Text("Open") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    urlTarget = null
+                    urlText = ""
+                }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -169,62 +415,118 @@ private fun DeviceRow(
     device: DeviceInfo,
     paired: Boolean,
     onForget: (() -> Unit)?,
-    onClipboardToggle: ((Boolean) -> Unit)?,
+    onSetPermission: ((UInt, Boolean) -> Unit)?,
+    onLock: (() -> Unit)?,
+    onFind: (() -> Unit)?,
+    onOpenUrl: (() -> Unit)?,
 ) {
-    val status = when {
-        device.online && device.address != null -> "Online · ${device.address}"
-        device.online -> "Online"
-        paired && device.address != null -> "Offline · ${device.address}"
-        paired -> "Offline"
-        else -> "Nearby · ${device.address ?: "?"}:${device.port.toInt()}"
-    }
-    ListItem(
-        headlineContent = { Text(device.name) },
-        supportingContent = { Text(status) },
-        leadingContent = {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(
-                        when {
-                            device.online -> Color(0xFF2E9D4F)
-                            paired -> MaterialTheme.colorScheme.outline
-                            else -> MaterialTheme.colorScheme.tertiary
-                        },
-                    ),
-            )
-        },
-        trailingContent = {
-            if (paired && onForget != null) {
-                Column(horizontalAlignment = Alignment.End) {
-                    if (onClipboardToggle != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "Clipboard",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Switch(
-                                checked = (device.permissions and PERM_CLIPBOARD) != 0u,
-                                onCheckedChange = onClipboardToggle,
-                            )
-                        }
-                    }
-                    TextButton(onClick = onForget) { Text("Forget") }
+    val status = buildString {
+        append(
+            when {
+                device.online && device.address != null -> "Online · ${device.address}"
+                device.online -> "Online"
+                paired && device.address != null -> "Offline · ${device.address}"
+                paired -> "Offline"
+                else -> "Nearby · ${device.address ?: "?"}:${device.port.toInt()}"
+            },
+        )
+        val presence = device.status
+        if (presence != null) {
+            val parts = buildList {
+                presence.batteryPercent?.let { percent ->
+                    add(
+                        if (presence.charging) "${percent.toInt()}% charging"
+                        else "${percent.toInt()}%",
+                    )
                 }
-            } else {
-                Text(
-                    text = "Not paired",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (presence.batteryPercent == null && presence.charging) add("charging")
+                presence.network?.let { add(it) }
             }
-        },
-    )
+            if (parts.isNotEmpty()) append(" · ").append(parts.joinToString(" · "))
+        }
+    }
+    Column {
+        ListItem(
+            headlineContent = { Text(device.name) },
+            supportingContent = { Text(status) },
+            leadingContent = {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                device.online -> Color(0xFF2E9D4F)
+                                paired -> MaterialTheme.colorScheme.outline
+                                else -> MaterialTheme.colorScheme.tertiary
+                            },
+                        ),
+                )
+            },
+            trailingContent = {
+                if (paired && onForget != null) {
+                    TextButton(onClick = onForget) { Text("Forget") }
+                } else {
+                    Text(
+                        text = "Not paired",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+        )
+        if (paired && onSetPermission != null && onLock != null && onFind != null && onOpenUrl != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onLock) { Text("Lock") }
+                TextButton(onClick = onFind) { Text("Ring") }
+                TextButton(onClick = onOpenUrl) { Text("Open URL") }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PermissionSwitch("Clipboard", PERM_CLIPBOARD, device.permissions, onSetPermission)
+                PermissionSwitch("Notifications", PERM_NOTIFY, device.permissions, onSetPermission)
+                PermissionSwitch("Lock", PERM_LOCK, device.permissions, onSetPermission)
+                PermissionSwitch("Find", PERM_FIND, device.permissions, onSetPermission)
+                PermissionSwitch("Links", PERM_URL, device.permissions, onSetPermission)
+                PermissionSwitch("Status", PERM_STATUS, device.permissions, onSetPermission)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionSwitch(
+    label: String,
+    permission: UInt,
+    permissions: UInt,
+    onChange: (UInt, Boolean) -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Switch(
+            checked = (permissions and permission) != 0u,
+            onCheckedChange = { enabled -> onChange(permission, enabled) },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

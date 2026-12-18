@@ -780,15 +780,35 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_pair_with_payload(
     ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_respond_lock_request(
+    ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_respond_transfer(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_clipboard(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_file(
     ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_find(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_lock(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_notification(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_send_url(
+    ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_clipboard_enabled(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_listener(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_local_status(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_lock_pin(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_lock_requires_confirmation(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_notification_app_blocked(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_permission(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_shutdown(
     ): Int
@@ -842,16 +862,36 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_pair_with_payload(`ptr`: Long,`payload`: RustBuffer.ByValue,
     ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_respond_lock_request(`ptr`: Long,`accept`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_mghub_ffi_fn_method_mghubnode_respond_transfer(`ptr`: Long,`transferId`: RustBuffer.ByValue,`accept`: Byte,`saveDir`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_send_clipboard(`ptr`: Long,`text`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_send_file(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,
     ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_send_find(`ptr`: Long,`deviceId`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_send_lock(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_send_notification(`ptr`: Long,`app`: RustBuffer.ByValue,`appName`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_send_url(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,
+    ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_set_clipboard_enabled(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`enabled`: Byte,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_set_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_set_local_status(`ptr`: Long,`batteryPercent`: RustBuffer.ByValue,`charging`: Byte,`network`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_set_lock_pin(`ptr`: Long,`pin`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_set_lock_requires_confirmation(`ptr`: Long,`enabled`: Byte,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_set_notification_app_blocked(`ptr`: Long,`app`: RustBuffer.ByValue,`blocked`: Byte,
+    ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_set_permission(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`permission`: Int,`enabled`: Byte,
+    ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_shutdown(`ptr`: Long,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_state(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1012,6 +1052,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_pair_with_payload() and 0xFFFF) != 21966) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_respond_lock_request() and 0xFFFF) != 51727) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_respond_transfer() and 0xFFFF) != 1395) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1021,10 +1064,37 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_file() and 0xFFFF) != 42478) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_find() and 0xFFFF) != 7957) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_lock() and 0xFFFF) != 3121) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_notification() and 0xFFFF) != 2850) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_send_url() and 0xFFFF) != 47235) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_clipboard_enabled() and 0xFFFF) != 43521) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_listener() and 0xFFFF) != 44845) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_local_status() and 0xFFFF) != 10616) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_lock_pin() and 0xFFFF) != 26566) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_lock_requires_confirmation() and 0xFFFF) != 54412) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_notification_app_blocked() and 0xFFFF) != 23921) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_permission() and 0xFFFF) != 19646) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_shutdown() and 0xFFFF) != 55238) {
@@ -1269,6 +1339,33 @@ private class JavaLangRefCleanable(
     val cleanable: java.lang.ref.Cleaner.Cleanable
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterUByte: FfiConverter<UByte, Byte> {
+    override fun lift(value: Byte): UByte {
+        return value.toUByte()
+    }
+
+    fun lift(value: Int): UByte {
+        return value.toUByte()
+    }
+
+    override fun read(buf: ByteBuffer): UByte {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: UByte): Byte {
+        return value.toByte()
+    }
+
+    override fun allocationSize(value: UByte) = 1UL
+
+    override fun write(value: UByte, buf: ByteBuffer) {
+        buf.put(value.toByte())
+    }
 }
 
 /**
@@ -1588,6 +1685,11 @@ public interface MghubNodeInterface {
     suspend fun `pairWithPayload`(`payload`: kotlin.String)
     
     /**
+     * Approve or decline a remote lock waiting for local confirmation.
+     */
+    fun `respondLockRequest`(`accept`: kotlin.Boolean)
+    
+    /**
      * Accept or decline a pending incoming transfer offer. On acceptance,
      * `save_dir` is the destination folder (platform staging folder or a
      * user-chosen folder); `None` uses the core's default incoming folder.
@@ -1608,6 +1710,27 @@ public interface MghubNodeInterface {
     suspend fun `sendFile`(`deviceId`: kotlin.String, `path`: kotlin.String): kotlin.String
     
     /**
+     * Ask a paired online device to ring / show a full-screen alert.
+     */
+    suspend fun `sendFind`(`deviceId`: kotlin.String)
+    
+    /**
+     * Ask a paired online device to lock its screen (optional target PIN).
+     */
+    suspend fun `sendLock`(`deviceId`: kotlin.String, `pin`: kotlin.String?)
+    
+    /**
+     * Broadcast a notification through the core's per-app filter and per-peer
+     * permission gating. Returns how many peer connections accepted it.
+     */
+    suspend fun `sendNotification`(`app`: kotlin.String, `appName`: kotlin.String, `title`: kotlin.String, `body`: kotlin.String): kotlin.UInt
+    
+    /**
+     * Ask a paired online device to open an HTTP(S) URL.
+     */
+    suspend fun `sendUrl`(`deviceId`: kotlin.String, `url`: kotlin.String)
+    
+    /**
      * Grant or revoke clipboard sync for one paired device.
      */
     suspend fun `setClipboardEnabled`(`deviceId`: kotlin.String, `enabled`: kotlin.Boolean)
@@ -1617,6 +1740,31 @@ public interface MghubNodeInterface {
      * immediately, then every change is pushed as a fresh snapshot.
      */
     fun `setListener`(`listener`: StateListener)
+    
+    /**
+     * Push this device's battery/charging/network status to online peers.
+     */
+    suspend fun `setLocalStatus`(`batteryPercent`: kotlin.UByte?, `charging`: kotlin.Boolean, `network`: kotlin.String?)
+    
+    /**
+     * Configure the optional PIN required for incoming remote lock commands.
+     */
+    suspend fun `setLockPin`(`pin`: kotlin.String?)
+    
+    /**
+     * Require local confirmation before executing incoming remote lock.
+     */
+    suspend fun `setLockRequiresConfirmation`(`enabled`: kotlin.Boolean)
+    
+    /**
+     * Block or unblock a sender-side app identifier from notification forwarding.
+     */
+    suspend fun `setNotificationAppBlocked`(`app`: kotlin.String, `blocked`: kotlin.Boolean)
+    
+    /**
+     * Grant or revoke any known per-feature permission for one paired device.
+     */
+    suspend fun `setPermission`(`deviceId`: kotlin.String, `permission`: kotlin.UInt, `enabled`: kotlin.Boolean)
     
     /**
      * Stop the node, close connections and shut discovery down.
@@ -1914,6 +2062,22 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
 
     
     /**
+     * Approve or decline a remote lock waiting for local confirmation.
+     */override fun `respondLockRequest`(`accept`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_respond_lock_request(
+        it,
+        
+        FfiConverterBoolean.lower(`accept`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Accept or decline a pending incoming transfer offer. On acceptance,
      * `save_dir` is the destination folder (platform staging folder or a
      * user-chosen folder); `None` uses the core's default incoming folder.
@@ -1998,6 +2162,115 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
 
     
     /**
+     * Ask a paired online device to ring / show a full-screen alert.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sendFind`(`deviceId`: kotlin.String) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_send_find(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`deviceId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Ask a paired online device to lock its screen (optional target PIN).
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sendLock`(`deviceId`: kotlin.String, `pin`: kotlin.String?) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_send_lock(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterOptionalString.lower(`pin`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Broadcast a notification through the core's per-app filter and per-peer
+     * permission gating. Returns how many peer connections accepted it.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sendNotification`(`app`: kotlin.String, `appName`: kotlin.String, `title`: kotlin.String, `body`: kotlin.String) : kotlin.UInt {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_send_notification(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`app`),
+        FfiConverterString.lower(`appName`),
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`body`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_u32(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_u32(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_u32(future) },
+        // lift function
+        { FfiConverterUInt.lift(it) },
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Ask a paired online device to open an HTTP(S) URL.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sendUrl`(`deviceId`: kotlin.String, `url`: kotlin.String) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_send_url(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterString.lower(`url`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Grant or revoke clipboard sync for one paired device.
      */
     @Throws(MghubException::class)
@@ -2039,6 +2312,141 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
     }
     
     
+
+    
+    /**
+     * Push this device's battery/charging/network status to online peers.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `setLocalStatus`(`batteryPercent`: kotlin.UByte?, `charging`: kotlin.Boolean, `network`: kotlin.String?) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_set_local_status(
+                uniffiHandle,
+                
+        FfiConverterOptionalUByte.lower(`batteryPercent`),
+        FfiConverterBoolean.lower(`charging`),
+        FfiConverterOptionalString.lower(`network`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Configure the optional PIN required for incoming remote lock commands.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `setLockPin`(`pin`: kotlin.String?) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_set_lock_pin(
+                uniffiHandle,
+                
+        FfiConverterOptionalString.lower(`pin`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Require local confirmation before executing incoming remote lock.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `setLockRequiresConfirmation`(`enabled`: kotlin.Boolean) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_set_lock_requires_confirmation(
+                uniffiHandle,
+                
+        FfiConverterBoolean.lower(`enabled`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Block or unblock a sender-side app identifier from notification forwarding.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `setNotificationAppBlocked`(`app`: kotlin.String, `blocked`: kotlin.Boolean) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_set_notification_app_blocked(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`app`),
+        FfiConverterBoolean.lower(`blocked`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Grant or revoke any known per-feature permission for one paired device.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `setPermission`(`deviceId`: kotlin.String, `permission`: kotlin.UInt, `enabled`: kotlin.Boolean) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_set_permission(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterUInt.lower(`permission`),
+        FfiConverterBoolean.lower(`enabled`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
 
     
     /**
@@ -2522,6 +2930,8 @@ data class DeviceInfo (
     var `paired`: kotlin.Boolean
     , 
     var `permissions`: kotlin.UInt
+    , 
+    var `status`: DeviceStatusInfo?
     
 ){
     
@@ -2546,6 +2956,7 @@ public object FfiConverterTypeDeviceInfo: FfiConverterRustBuffer<DeviceInfo> {
             FfiConverterUShort.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterOptionalTypeDeviceStatusInfo.read(buf),
         )
     }
 
@@ -2557,7 +2968,8 @@ public object FfiConverterTypeDeviceInfo: FfiConverterRustBuffer<DeviceInfo> {
             FfiConverterOptionalString.allocationSize(value.`address`) +
             FfiConverterUShort.allocationSize(value.`port`) +
             FfiConverterBoolean.allocationSize(value.`paired`) +
-            FfiConverterUInt.allocationSize(value.`permissions`)
+            FfiConverterUInt.allocationSize(value.`permissions`) +
+            FfiConverterOptionalTypeDeviceStatusInfo.allocationSize(value.`status`)
     )
 
     override fun write(value: DeviceInfo, buf: ByteBuffer) {
@@ -2569,6 +2981,104 @@ public object FfiConverterTypeDeviceInfo: FfiConverterRustBuffer<DeviceInfo> {
             FfiConverterUShort.write(value.`port`, buf)
             FfiConverterBoolean.write(value.`paired`, buf)
             FfiConverterUInt.write(value.`permissions`, buf)
+            FfiConverterOptionalTypeDeviceStatusInfo.write(value.`status`, buf)
+    }
+}
+
+
+
+/**
+ * Battery/charging/network status reported by a peer or this device.
+ */
+data class DeviceStatusInfo (
+    var `batteryPercent`: kotlin.UByte?
+    , 
+    var `charging`: kotlin.Boolean
+    , 
+    var `network`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDeviceStatusInfo: FfiConverterRustBuffer<DeviceStatusInfo> {
+    override fun read(buf: ByteBuffer): DeviceStatusInfo {
+        return DeviceStatusInfo(
+            FfiConverterOptionalUByte.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DeviceStatusInfo) = (
+            FfiConverterOptionalUByte.allocationSize(value.`batteryPercent`) +
+            FfiConverterBoolean.allocationSize(value.`charging`) +
+            FfiConverterOptionalString.allocationSize(value.`network`)
+    )
+
+    override fun write(value: DeviceStatusInfo, buf: ByteBuffer) {
+            FfiConverterOptionalUByte.write(value.`batteryPercent`, buf)
+            FfiConverterBoolean.write(value.`charging`, buf)
+            FfiConverterOptionalString.write(value.`network`, buf)
+    }
+}
+
+
+
+/**
+ * Find/ring request from a paired peer.
+ */
+data class FindRequestInfo (
+    var `revision`: kotlin.ULong
+    , 
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `requestedAt`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFindRequestInfo: FfiConverterRustBuffer<FindRequestInfo> {
+    override fun read(buf: ByteBuffer): FindRequestInfo {
+        return FindRequestInfo(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FindRequestInfo) = (
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterULong.allocationSize(value.`requestedAt`)
+    )
+
+    override fun write(value: FindRequestInfo, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterULong.write(value.`requestedAt`, buf)
     }
 }
 
@@ -2593,6 +3103,24 @@ data class HubState (
     var `transfers`: List<TransferInfo>
     , 
     var `clipboard`: ClipboardInfo?
+    , 
+    var `notification`: NotificationInfo?
+    , 
+    var `lockPrompt`: LockPromptInfo?
+    , 
+    var `lockRequest`: LockRequestInfo?
+    , 
+    var `findRequest`: FindRequestInfo?
+    , 
+    var `openUrl`: OpenUrlInfo?
+    , 
+    var `selfStatus`: DeviceStatusInfo?
+    , 
+    var `blockedNotificationApps`: List<kotlin.String>
+    , 
+    var `lockRequiresConfirmation`: kotlin.Boolean
+    , 
+    var `hasLockPin`: kotlin.Boolean
     , 
     var `pairing`: PairingState?
     , 
@@ -2621,6 +3149,15 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.read(buf),
             FfiConverterSequenceTypeTransferInfo.read(buf),
             FfiConverterOptionalTypeClipboardInfo.read(buf),
+            FfiConverterOptionalTypeNotificationInfo.read(buf),
+            FfiConverterOptionalTypeLockPromptInfo.read(buf),
+            FfiConverterOptionalTypeLockRequestInfo.read(buf),
+            FfiConverterOptionalTypeFindRequestInfo.read(buf),
+            FfiConverterOptionalTypeOpenUrlInfo.read(buf),
+            FfiConverterOptionalTypeDeviceStatusInfo.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalTypePairingState.read(buf),
             FfiConverterOptionalString.read(buf),
         )
@@ -2635,6 +3172,15 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.allocationSize(value.`nearby`) +
             FfiConverterSequenceTypeTransferInfo.allocationSize(value.`transfers`) +
             FfiConverterOptionalTypeClipboardInfo.allocationSize(value.`clipboard`) +
+            FfiConverterOptionalTypeNotificationInfo.allocationSize(value.`notification`) +
+            FfiConverterOptionalTypeLockPromptInfo.allocationSize(value.`lockPrompt`) +
+            FfiConverterOptionalTypeLockRequestInfo.allocationSize(value.`lockRequest`) +
+            FfiConverterOptionalTypeFindRequestInfo.allocationSize(value.`findRequest`) +
+            FfiConverterOptionalTypeOpenUrlInfo.allocationSize(value.`openUrl`) +
+            FfiConverterOptionalTypeDeviceStatusInfo.allocationSize(value.`selfStatus`) +
+            FfiConverterSequenceString.allocationSize(value.`blockedNotificationApps`) +
+            FfiConverterBoolean.allocationSize(value.`lockRequiresConfirmation`) +
+            FfiConverterBoolean.allocationSize(value.`hasLockPin`) +
             FfiConverterOptionalTypePairingState.allocationSize(value.`pairing`) +
             FfiConverterOptionalString.allocationSize(value.`notice`)
     )
@@ -2648,8 +3194,241 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.write(value.`nearby`, buf)
             FfiConverterSequenceTypeTransferInfo.write(value.`transfers`, buf)
             FfiConverterOptionalTypeClipboardInfo.write(value.`clipboard`, buf)
+            FfiConverterOptionalTypeNotificationInfo.write(value.`notification`, buf)
+            FfiConverterOptionalTypeLockPromptInfo.write(value.`lockPrompt`, buf)
+            FfiConverterOptionalTypeLockRequestInfo.write(value.`lockRequest`, buf)
+            FfiConverterOptionalTypeFindRequestInfo.write(value.`findRequest`, buf)
+            FfiConverterOptionalTypeOpenUrlInfo.write(value.`openUrl`, buf)
+            FfiConverterOptionalTypeDeviceStatusInfo.write(value.`selfStatus`, buf)
+            FfiConverterSequenceString.write(value.`blockedNotificationApps`, buf)
+            FfiConverterBoolean.write(value.`lockRequiresConfirmation`, buf)
+            FfiConverterBoolean.write(value.`hasLockPin`, buf)
             FfiConverterOptionalTypePairingState.write(value.`pairing`, buf)
             FfiConverterOptionalString.write(value.`notice`, buf)
+    }
+}
+
+
+
+/**
+ * Remote lock waiting for local user confirmation.
+ */
+data class LockPromptInfo (
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `requestedAt`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeLockPromptInfo: FfiConverterRustBuffer<LockPromptInfo> {
+    override fun read(buf: ByteBuffer): LockPromptInfo {
+        return LockPromptInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: LockPromptInfo) = (
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterULong.allocationSize(value.`requestedAt`)
+    )
+
+    override fun write(value: LockPromptInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterULong.write(value.`requestedAt`, buf)
+    }
+}
+
+
+
+/**
+ * Approved remote-lock event for the platform adapter.
+ */
+data class LockRequestInfo (
+    var `revision`: kotlin.ULong
+    , 
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `requestedAt`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeLockRequestInfo: FfiConverterRustBuffer<LockRequestInfo> {
+    override fun read(buf: ByteBuffer): LockRequestInfo {
+        return LockRequestInfo(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: LockRequestInfo) = (
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterULong.allocationSize(value.`requestedAt`)
+    )
+
+    override fun write(value: LockRequestInfo, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterULong.write(value.`requestedAt`, buf)
+    }
+}
+
+
+
+/**
+ * A notification forwarded by a paired peer.
+ */
+data class NotificationInfo (
+    var `revision`: kotlin.ULong
+    , 
+    var `app`: kotlin.String
+    , 
+    var `appName`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `body`: kotlin.String
+    , 
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `receivedAt`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNotificationInfo: FfiConverterRustBuffer<NotificationInfo> {
+    override fun read(buf: ByteBuffer): NotificationInfo {
+        return NotificationInfo(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NotificationInfo) = (
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterString.allocationSize(value.`app`) +
+            FfiConverterString.allocationSize(value.`appName`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`body`) +
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterULong.allocationSize(value.`receivedAt`)
+    )
+
+    override fun write(value: NotificationInfo, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterString.write(value.`app`, buf)
+            FfiConverterString.write(value.`appName`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`body`, buf)
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterULong.write(value.`receivedAt`, buf)
+    }
+}
+
+
+
+/**
+ * Open-URL request from a paired peer.
+ */
+data class OpenUrlInfo (
+    var `revision`: kotlin.ULong
+    , 
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `url`: kotlin.String
+    , 
+    var `receivedAt`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeOpenUrlInfo: FfiConverterRustBuffer<OpenUrlInfo> {
+    override fun read(buf: ByteBuffer): OpenUrlInfo {
+        return OpenUrlInfo(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: OpenUrlInfo) = (
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterString.allocationSize(value.`url`) +
+            FfiConverterULong.allocationSize(value.`receivedAt`)
+    )
+
+    override fun write(value: OpenUrlInfo, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterString.write(value.`url`, buf)
+            FfiConverterULong.write(value.`receivedAt`, buf)
     }
 }
 
@@ -3057,6 +3836,38 @@ public object FfiConverterTypeTransferStatus: FfiConverterRustBuffer<TransferSta
 /**
  * @suppress
  */
+public object FfiConverterOptionalUByte: FfiConverterRustBuffer<kotlin.UByte?> {
+    override fun read(buf: ByteBuffer): kotlin.UByte? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUByte.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UByte?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUByte.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UByte?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUByte.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
     override fun read(buf: ByteBuffer): kotlin.String? {
         if (buf.get().toInt() == 0) {
@@ -3121,6 +3932,198 @@ public object FfiConverterOptionalTypeClipboardInfo: FfiConverterRustBuffer<Clip
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeDeviceStatusInfo: FfiConverterRustBuffer<DeviceStatusInfo?> {
+    override fun read(buf: ByteBuffer): DeviceStatusInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeDeviceStatusInfo.read(buf)
+    }
+
+    override fun allocationSize(value: DeviceStatusInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeDeviceStatusInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: DeviceStatusInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeDeviceStatusInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFindRequestInfo: FfiConverterRustBuffer<FindRequestInfo?> {
+    override fun read(buf: ByteBuffer): FindRequestInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFindRequestInfo.read(buf)
+    }
+
+    override fun allocationSize(value: FindRequestInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFindRequestInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FindRequestInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFindRequestInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeLockPromptInfo: FfiConverterRustBuffer<LockPromptInfo?> {
+    override fun read(buf: ByteBuffer): LockPromptInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeLockPromptInfo.read(buf)
+    }
+
+    override fun allocationSize(value: LockPromptInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeLockPromptInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: LockPromptInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeLockPromptInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeLockRequestInfo: FfiConverterRustBuffer<LockRequestInfo?> {
+    override fun read(buf: ByteBuffer): LockRequestInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeLockRequestInfo.read(buf)
+    }
+
+    override fun allocationSize(value: LockRequestInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeLockRequestInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: LockRequestInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeLockRequestInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeNotificationInfo: FfiConverterRustBuffer<NotificationInfo?> {
+    override fun read(buf: ByteBuffer): NotificationInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeNotificationInfo.read(buf)
+    }
+
+    override fun allocationSize(value: NotificationInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeNotificationInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: NotificationInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeNotificationInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeOpenUrlInfo: FfiConverterRustBuffer<OpenUrlInfo?> {
+    override fun read(buf: ByteBuffer): OpenUrlInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeOpenUrlInfo.read(buf)
+    }
+
+    override fun allocationSize(value: OpenUrlInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeOpenUrlInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: OpenUrlInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeOpenUrlInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypePairingState: FfiConverterRustBuffer<PairingState?> {
     override fun read(buf: ByteBuffer): PairingState? {
         if (buf.get().toInt() == 0) {
@@ -3143,6 +4146,34 @@ public object FfiConverterOptionalTypePairingState: FfiConverterRustBuffer<Pairi
         } else {
             buf.put(1)
             FfiConverterTypePairingState.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
         }
     }
 }
