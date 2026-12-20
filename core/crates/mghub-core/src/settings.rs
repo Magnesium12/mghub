@@ -60,15 +60,14 @@ impl SettingsStore {
         if present == blocked {
             return Ok(false);
         }
+        let mut next = self.settings.clone();
         if blocked {
-            self.settings.blocked_notification_apps.push(app.to_string());
-            self.settings.blocked_notification_apps.sort();
+            next.blocked_notification_apps.push(app.to_string());
+            next.blocked_notification_apps.sort();
         } else {
-            self.settings
-                .blocked_notification_apps
-                .retain(|item| item != app);
+            next.blocked_notification_apps.retain(|item| item != app);
         }
-        self.save()?;
+        self.commit(next)?;
         Ok(true)
     }
 
@@ -77,12 +76,13 @@ impl SettingsStore {
     }
 
     pub fn set_lock_pin(&mut self, pin: Option<&str>) -> Result<()> {
-        let next = pin.map(str::to_string);
-        if self.settings.lock_pin == next {
+        let next_pin = pin.map(str::to_string);
+        if self.settings.lock_pin == next_pin {
             return Ok(());
         }
-        self.settings.lock_pin = next;
-        self.save()
+        let mut next = self.settings.clone();
+        next.lock_pin = next_pin;
+        self.commit(next)
     }
 
     pub fn lock_requires_confirmation(&self) -> bool {
@@ -93,14 +93,19 @@ impl SettingsStore {
         if self.settings.lock_requires_confirmation == enabled {
             return Ok(());
         }
-        self.settings.lock_requires_confirmation = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.lock_requires_confirmation = enabled;
+        self.commit(next)
     }
 
-    fn save(&self) -> Result<()> {
-        let json = serde_json::to_vec_pretty(&self.settings)
+    /// Persist `next` first and only then swap it into memory, so a failed
+    /// write never leaves memory diverged from disk.
+    fn commit(&mut self, next: SettingsFile) -> Result<()> {
+        let json = serde_json::to_vec_pretty(&next)
             .map_err(|e| Error::Internal(format!("serialize settings: {e}")))?;
-        write_atomic(&self.path, &json, 0o600)
+        write_atomic(&self.path, &json, 0o600)?;
+        self.settings = next;
+        Ok(())
     }
 }
 
@@ -123,6 +128,24 @@ mod tests {
         assert!(reloaded.is_notification_app_blocked("com.example.chat"));
         assert_eq!(reloaded.lock_pin(), Some("4821"));
         assert!(reloaded.lock_requires_confirmation());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_does_not_mutate_memory() {
+        let dir = std::env::temp_dir().join(format!("mghub-settings-{}", random_device_id()));
+        let path = dir.join("settings.json");
+        let mut store = SettingsStore::load(&path).unwrap();
+        // Make the destination impossible to rename over (a directory).
+        std::fs::create_dir_all(&path).unwrap();
+
+        assert!(store.set_notification_app_blocked("com.example.chat", true).is_err());
+        assert!(!store.is_notification_app_blocked("com.example.chat"));
+        assert!(store.set_lock_pin(Some("4821")).is_err());
+        assert_eq!(store.lock_pin(), None);
+        assert!(store.set_lock_requires_confirmation(true).is_err());
+        assert!(!store.lock_requires_confirmation());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

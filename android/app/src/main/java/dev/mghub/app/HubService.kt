@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -16,11 +18,13 @@ import android.os.Looper
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -29,6 +33,7 @@ import uniffi.mghub_ffi.ClipboardInfo
 import uniffi.mghub_ffi.HubState
 import uniffi.mghub_ffi.MghubNode
 import uniffi.mghub_ffi.StateListener
+import uniffi.mghub_ffi.StreamStatus
 import uniffi.mghub_ffi.TransferDirection
 import uniffi.mghub_ffi.TransferStatus
 import java.io.File
@@ -53,6 +58,21 @@ class HubService : Service() {
     private var lastLockRevision: ULong = 0UL
     private var lastFindRevision: ULong = 0UL
     private var lastOpenUrlRevision: ULong = 0UL
+    /** Active outgoing audio cast, if any. Main-thread owned. */
+    @Volatile
+    private var activeAudioCast: AudioCastSession? = null
+    /** MediaProjection acquired for the current audio cast. Main-thread owned. */
+    @Volatile
+    private var mediaProjection: MediaProjection? = null
+    /** Guards asynchronous cast startup against a concurrent stop. */
+    @Volatile
+    private var audioCastToken: Long = 0L
+    /** Serializes node startup/teardown so concurrent callers create one node. */
+    private val nodeLock = Any()
+    private var nodeStarting = false
+    /** Incremented on teardown so an in-flight startup cannot install a node. */
+    @Volatile
+    private var nodeGeneration = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -60,20 +80,27 @@ class HubService : Service() {
         ClipboardNotifications.ensureChannel(this)
         LocalNotifications.ensureChannels(this)
         FindAlerts.ensureChannel(this)
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-        )
+        setForeground(includeProjection = false)
         acquireMulticastLock()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopHub()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopHub()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START_AUDIO_CAST -> {
+                val deviceId = intent.getStringExtra(EXTRA_CAST_DEVICE_ID)
+                val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, 0)
+                val resultData = projectionResultData(intent)
+                if (deviceId != null && resultData != null) {
+                    Handler(Looper.getMainLooper()).post {
+                        startAudioCast(deviceId, resultCode, resultData)
+                    }
+                }
+            }
         }
         ensureNode()
         return START_STICKY
@@ -90,27 +117,83 @@ class HubService : Service() {
     }
 
     private fun ensureNode() {
-        if (HubService.node != null) return
-        val dir = File(filesDir, "hub").apply { mkdirs() }
-        val name = deviceName()
+        val generation: Long
+        val dir: File
+        val name: String
+        synchronized(nodeLock) {
+            if (HubService.node != null || nodeStarting) return
+            nodeStarting = true
+            generation = nodeGeneration
+            _error.value = null
+            dir = File(filesDir, "hub").apply { mkdirs() }
+            name = deviceName()
+        }
         scope.launch {
+            var candidate: MghubNode? = null
+            var installed = false
             try {
                 val created = MghubNode(dir.absolutePath, name, true)
+                candidate = created
+                created.setMediaListener(AudioPlayback)
                 created.setListener(object : StateListener {
                     override fun onState(state: HubState) {
+                        if (generation != nodeGeneration) return
                         _state.value = state
+                        AudioPlayback.retain(
+                            state.streams
+                                .filter {
+                                    it.status == StreamStatus.PENDING ||
+                                        it.status == StreamStatus.ACTIVE
+                                }
+                                .map { it.id }
+                                .toSet(),
+                        )
+                        handleAudioCastState(state)
                         handleClipboardState(state)
                         handleFeatureState(state)
                         importCompletedReceives(state)
                         cleanupStagedSends(state)
                     }
                 })
-                HubService.node = created
+                val accepted = synchronized(nodeLock) {
+                    if (generation != nodeGeneration) {
+                        false
+                    } else {
+                        nodeStarting = false
+                        HubService.node = created
+                        true
+                    }
+                }
+                if (!accepted) {
+                    runCatching { created.shutdown() }
+                    runCatching { created.close() }
+                    return@launch
+                }
+                installed = true
                 _state.value = created.state()
                 _error.value = null
                 StatusReporter.start(applicationContext, scope, created)
             } catch (t: Throwable) {
-                _error.value = t.message ?: "Could not start the hub"
+                val cleanup = synchronized(nodeLock) {
+                    if (generation == nodeGeneration) {
+                        nodeStarting = false
+                        if (installed && HubService.node === candidate) {
+                            HubService.node = null
+                        }
+                        true
+                    } else {
+                        !installed
+                    }
+                }
+                if (cleanup) {
+                    candidate?.let {
+                        runCatching { it.shutdown() }
+                        runCatching { it.close() }
+                    }
+                    if (generation == nodeGeneration) {
+                        _error.value = t.message ?: "Could not start the hub"
+                    }
+                }
             }
         }
     }
@@ -173,15 +256,161 @@ class HubService : Service() {
         }
     }
 
+    /** Wait briefly for the asynchronous node startup to finish. */
+    private suspend fun awaitNode(): MghubNode? {
+        HubService.node?.let { return it }
+        ensureNode()
+        return withTimeoutOrNull(AppConfig.NODE_START_TIMEOUT_MS) {
+            while (HubService.node == null && _error.value == null) {
+                delay(AppConfig.NODE_START_POLL_MS)
+            }
+            HubService.node
+        }
+    }
+
+    /**
+     * Begin an audio cast after the activity has collected MediaProjection
+     * consent. Runs on the main thread so foreground-service promotion and
+     * MediaProjection callback registration stay ordered.
+     */
+    private fun startAudioCast(deviceId: String, resultCode: Int, resultData: Intent) {
+        stopAudioCastInternal(restoreForeground = true)
+        val token = ++audioCastToken
+        setForeground(includeProjection = true)
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (manager == null) {
+            failAudioCast(token, "Media projection is unavailable on this device")
+            return
+        }
+        val projection = runCatching { manager.getMediaProjection(resultCode, resultData) }.getOrNull()
+        if (projection == null) {
+            failAudioCast(token, "Screen capture consent was not granted")
+            return
+        }
+        mediaProjection = projection
+        projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                if (mediaProjection === projection) {
+                    // The system already stopped this projection; clear it
+                    // before cleanup so we do not call stop() re-entrantly.
+                    mediaProjection = null
+                    stopAudioCastInternal(restoreForeground = true)
+                }
+            }
+        }, Handler(Looper.getMainLooper()))
+
+        scope.launch {
+            val node = awaitNode()
+            if (token != audioCastToken) return@launch
+            if (node == null) {
+                val reason = HubService.error.value
+                    ?: "The hub is still starting, try again in a moment"
+                Handler(Looper.getMainLooper()).post {
+                    failAudioCast(token, reason)
+                }
+                return@launch
+            }
+            val session = AudioCastSession(node, deviceId, projection) { message ->
+                Handler(Looper.getMainLooper()).post { failAudioCast(token, message) }
+            }
+            Handler(Looper.getMainLooper()).post {
+                if (token != audioCastToken) {
+                    session.stop()
+                    return@post
+                }
+                activeAudioCast = session
+                scope.launch {
+                    try {
+                        session.start()
+                        Handler(Looper.getMainLooper()).post {
+                            if (token == audioCastToken) {
+                                handleAudioCastState(node.state())
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Handler(Looper.getMainLooper()).post {
+                            failAudioCast(token, t.message ?: "Could not start audio cast")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun failAudioCast(token: Long, message: String) {
+        if (token != audioCastToken) return
+        stopAudioCastInternal(restoreForeground = true)
+        Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun stopAudioCastInternal(restoreForeground: Boolean) {
+        audioCastToken += 1
+        activeAudioCast?.stop()
+        activeAudioCast = null
+        val projection = mediaProjection
+        mediaProjection = null
+        if (projection != null) runCatching { projection.stop() }
+        if (restoreForeground) setForeground(includeProjection = false)
+    }
+
+    /** End the cast when its core stream finishes or fails. */
+    private fun handleAudioCastState(state: HubState) {
+        val session = activeAudioCast ?: return
+        val streamId = session.streamId ?: return
+        val stream = state.streams.firstOrNull { it.id == streamId } ?: return
+        if (stream.status != StreamStatus.ENDED && stream.status != StreamStatus.FAILED) return
+        val message = if (stream.status == StreamStatus.FAILED) {
+            stream.error ?: "Audio cast failed"
+        } else {
+            null
+        }
+        Handler(Looper.getMainLooper()).post {
+            if (activeAudioCast !== session) return@post
+            stopAudioCastInternal(restoreForeground = true)
+            if (message != null) {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun projectionResultData(intent: Intent): Intent? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+        }
+
+    private fun setForeground(includeProjection: Boolean) {
+        val types = if (includeProjection) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        }
+        runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), types)
+        }
+    }
+
     /** Stop the node and close all connections (blocking briefly only at shutdown). */
     private fun stopHub() {
-        val current = HubService.node ?: return
-        HubService.node = null
-        _state.value = null
-        runBlocking {
-            withTimeoutOrNull(1500) { runCatching { current.shutdown() } }
+        val current = synchronized(nodeLock) {
+            nodeGeneration += 1
+            nodeStarting = false
+            val running = HubService.node
+            HubService.node = null
+            running
         }
-        runCatching { current.close() }
+        stopAudioCastInternal(restoreForeground = false)
+        AudioPlayback.stopAll()
+        _state.value = null
+        if (current != null) {
+            runBlocking {
+                withTimeoutOrNull(AppConfig.SHUTDOWN_TIMEOUT_MS) { runCatching { current.shutdown() } }
+            }
+            runCatching { current.close() }
+        }
     }
 
     /**
@@ -302,6 +531,21 @@ class HubService : Service() {
         private const val CHANNEL_ID = "hub"
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "dev.mghub.app.action.STOP"
+        private const val ACTION_START_AUDIO_CAST = "dev.mghub.app.action.START_AUDIO_CAST"
+        private const val EXTRA_CAST_DEVICE_ID = "dev.mghub.app.extra.CAST_DEVICE_ID"
+        private const val EXTRA_PROJECTION_RESULT_CODE = "dev.mghub.app.extra.PROJECTION_RESULT_CODE"
+        private const val EXTRA_PROJECTION_DATA = "dev.mghub.app.extra.PROJECTION_DATA"
+
+        /** Ask the service to start an audio cast with MediaProjection consent. */
+        fun startAudioCast(context: Context, deviceId: String, resultCode: Int, resultData: Intent) {
+            val intent = Intent(context, HubService::class.java).apply {
+                action = ACTION_START_AUDIO_CAST
+                putExtra(EXTRA_CAST_DEVICE_ID, deviceId)
+                putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
+                putExtra(EXTRA_PROJECTION_DATA, resultData)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
 
         /** Running node handle; null until the service has finished starting it. */
         @Volatile

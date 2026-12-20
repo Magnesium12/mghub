@@ -4,17 +4,25 @@ A LAN-only hub for your devices. mghub connects phones and computers on the same
 local network to share clipboard, files, audio, notifications and small remote
 actions — with end-to-end encryption, no accounts, no cloud and no relay.
 
-This repository currently contains **M0 (Foundations)**:
+This repository currently implements **M0–M5** (foundations through audio cast):
 
 - `core/` — Rust workspace
   - `crates/mghub-core` — identity, pairing (QR + 6-digit code), TLS 1.3 transport
     with public-key pinning, mDNS discovery, trust store, connection engine and
-    observable state stream.
-  - `crates/mghub-ffi` — UniFFI surface (Kotlin/Swift bindings) over the core.
-  - `crates/mghub-linux` — native GTK4 + libadwaita desktop app.
+    observable state stream; file transfer, clipboard, notifications, remote
+    lock/find/status/open-URL, and Opus audio / JPEG screen stream framing with a
+    jitter buffer.
+  - `crates/mghub-ffi` — UniFFI surface (Kotlin/Swift bindings) over the core,
+    including media stream control and a media listener callback interface.
+  - `crates/mghub-linux` — native GTK4 + libadwaita desktop app with clipboard,
+    notifications, lock/find/status/open-URL and PulseAudio/PipeWire monitor
+    capture + CPAL playback for audio casting.
   - `crates/mghub-cli` — headless peer for testing and scripting.
 - `android/` — Jetpack Compose app with a foreground service owning the Rust core,
-  QR scanning (CameraX + ZXing) and generated UniFFI Kotlin bindings.
+  file share target, clipboard, notification forwarding, lock/find/status/open-URL,
+  QR scanning (CameraX + ZXing), audio casting (MediaProjection +
+  `AudioPlaybackCapture` → core Opus encoder, decoded frames → `AudioTrack`) and
+  generated UniFFI Kotlin bindings.
 - `docs/plan.md` — the full implementation plan.
 
 ## How pairing works
@@ -35,7 +43,9 @@ automatically reconnects known devices when they reappear on the network.
 
 ## Linux desktop app
 
-Requirements (Arch package names): `rust`, `gtk4`, `libadwaita`, `pkg-config`.
+Requirements (Arch package names): `rust`, `gtk4`, `libadwaita`, `libpulse`,
+`alsa-lib`, `pkg-config`. Audio capture works with PulseAudio and PipeWire's
+Pulse compatibility layer; playback uses CPAL through the default output device.
 
 ```sh
 cd core
@@ -45,7 +55,11 @@ cargo run -p mghub-linux -- --dir /tmp/mghub-a --name "My Laptop"
 Options: `--dir PATH` (data directory, default `~/.local/share/mghub`),
 `--name NAME`, `--no-mdns`, `--help`.
 
-The window lists paired and nearby devices and offers a pairing screen. If two
+The window lists paired and nearby devices and offers a pairing screen, device
+permissions, file transfers, settings and a **Cast audio…** action. Casting asks
+you to pick a PulseAudio/PipeWire monitor source; capture begins only after the
+receiving peer accepts the stream, and either side can stop it. Incoming audio
+streams play automatically when the peer has the Audio permission. If two
 instances are useful on one machine, give them different `--dir` and `--name`
 values; the second instance normally activates the first (GtkApplication).
 
@@ -62,7 +76,8 @@ cargo run -p mghub-cli -- --dir /tmp/mghub-c --name "Joiner" run --join 127.0.0.
 `run` options: `--offer` (start pairing), `--join URI|HOST:PORT`, `--yes`
 (auto-confirm prompts; QR payloads auto-confirm the joiner), `--no-mdns`,
 `--seconds N`. Output lines are prefixed with `SELF`, `PAYLOAD`, `OFFER`,
-`PROMPT`, `PAIRING`, `DEVICE`, `NEARBY` and `NOTICE`.
+`PROMPT`, `PAIRING`, `DEVICE`, `NEARBY`, `TRANSFER`, `STREAM`, `CLIPBOARD`,
+`NOTIFICATION`, `LOCK`, `FIND`, `OPEN_URL`, `STATUS` and `NOTICE`.
 
 ## Android app
 
@@ -102,7 +117,16 @@ cargo run -p mghub-ffi --features cli --bin uniffi-bindgen -- \
 The app runs a foreground service that owns `MghubNode`, keeps a multicast lock
 for mDNS, shows paired/nearby devices, and supports showing a pairing QR,
 scanning a QR, manual `host:port` join, confirmation and forgetting devices.
-`POST_NOTIFICATIONS` and `CAMERA` are requested at runtime.
+It also supports sharing files, clipboard sync, notification forwarding, remote
+lock/find/open-URL, status reporting and audio casting.
+
+Audio casting on Android requires `RECORD_AUDIO` plus a fresh MediaProjection
+consent prompt for every cast. The service promotes itself with the
+`mediaProjection` foreground-service type before obtaining the projection,
+captures device playback through `AudioPlaybackCapture`, and streams Opus audio
+to the selected peer; incoming decoded audio plays through a per-stream
+`AudioTrack`. `POST_NOTIFICATIONS`, `CAMERA` and `RECORD_AUDIO` are requested at
+runtime.
 
 ## Tests
 
@@ -111,12 +135,15 @@ cd core
 cargo test --workspace
 ```
 
-`mghub-core` unit tests cover protocol encoding, QR payloads, pairing codes and
-trust behavior; `crates/mghub-core/tests/e2e.rs` exercises full TLS pairing over
-loopback (manual code confirmation, QR join with pin verification, and rejection).
+`mghub-core` unit tests cover protocol encoding, QR payloads, pairing codes,
+trust behavior, stream framing/codecs, jitter buffering and media sinks;
+`crates/mghub-core/tests/e2e.rs` exercises full TLS pairing over loopback
+(manual code confirmation, QR join with pin verification, rejection), file
+transfers, clipboard/notifications/actions and Opus audio + JPEG stream
+round-trips including permission and cleanup behavior.
 
 ## Status / next milestones
 
-M0 foundations are implemented for Linux and Android. Next up per
-`docs/plan.md`: clipboard, files, notifications, audio casting, remote
-lock/find/open-URL, and the iOS peer.
+M0–M5 are implemented for Linux and Android. The remaining **M6** work from
+`docs/plan.md` is iOS parity plus release packaging (AppImage/Flatpak with
+sandbox notes, APK/release builds, and an iOS UniFFI xcframework).

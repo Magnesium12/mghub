@@ -60,21 +60,26 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         random_device_id()
     ));
 
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
+    let result = (|| -> Result<()> {
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(mode);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(mode);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(data)?;
+            file.sync_all()?;
         }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    result
 }
 
 /// Read a JSON file, returning `None` if it does not exist.

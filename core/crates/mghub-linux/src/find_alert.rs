@@ -10,24 +10,26 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
+use crate::config::ui;
+
 /// Show the fullscreen find alert for `peer_name` and return its window.
 pub fn show(parent: &adw::ApplicationWindow, peer_name: &str) -> gtk::Window {
     let window = gtk::Window::builder()
         .title("Find my device")
         .modal(true)
-        .default_width(420)
-        .default_height(320)
+        .default_width(ui::FIND_ALERT_WIDTH)
+        .default_height(ui::FIND_ALERT_HEIGHT)
         .build();
     window.set_transient_for(Some(parent));
     window.add_css_class("find-alert");
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 20);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, ui::FIND_ALERT_SPACING);
     content.set_valign(gtk::Align::Center);
     content.set_halign(gtk::Align::Center);
-    content.set_margin_top(32);
-    content.set_margin_bottom(32);
-    content.set_margin_start(32);
-    content.set_margin_end(32);
+    content.set_margin_top(ui::FIND_ALERT_MARGIN);
+    content.set_margin_bottom(ui::FIND_ALERT_MARGIN);
+    content.set_margin_start(ui::FIND_ALERT_MARGIN);
+    content.set_margin_end(ui::FIND_ALERT_MARGIN);
 
     let title = gtk::Label::new(Some("Find my device"));
     title.add_css_class("title-1");
@@ -53,7 +55,7 @@ pub fn show(parent: &adw::ApplicationWindow, peer_name: &str) -> gtk::Window {
     let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     play_alarm();
     let repeat = timer.clone();
-    let source = glib::timeout_add_seconds_local(2, move || {
+    let source = glib::timeout_add_seconds_local(ui::FIND_ALERT_INTERVAL_SECS, move || {
         play_alarm();
         let _ = &repeat;
         glib::ControlFlow::Continue

@@ -1,0 +1,88 @@
+//! Centralized timing, capacity and policy defaults for `mghub-core`.
+//!
+//! Protocol wire limits stay next to their encoders (for example
+//! [`crate::protocol::MAX_FRAME_LEN`] and [`crate::streaming`] codec constants)
+//! while orchestration timing and queue capacities live here so every layer
+//! uses the same values and tests can reason about them in one place.
+
+pub mod engine {
+    use std::time::Duration;
+
+    /// How long a host waits for a joiner after showing its code.
+    pub const PAIRING_WINDOW: Duration = Duration::from_secs(60);
+    /// How long a joiner waits for the pairing exchange to finish.
+    pub const JOIN_WINDOW: Duration = Duration::from_secs(90);
+    /// TLS handshake timeout for inbound and outbound connections.
+    pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+    /// Unknown inbound connections must send `Hello` + `PairRequest` within this.
+    pub const INBOUND_UNKNOWN_TTL: Duration = Duration::from_secs(15);
+    /// Control connections receive a ping every this many 1-second ticks.
+    pub const PING_INTERVAL_TICKS: u32 = 10;
+    /// A trusted peer with no traffic for this long is considered gone.
+    pub const PEER_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Minimum spacing between automatic redial attempts to an offline peer.
+    pub const REDIAL_INTERVAL: Duration = Duration::from_secs(3);
+    /// User-facing notices disappear after this long.
+    pub const NOTICE_TTL: Duration = Duration::from_secs(8);
+    /// Unknown inbound connections tolerated per IP per window.
+    pub const RATE_LIMIT_MAX: usize = 10;
+    pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+    /// Supervisor maintenance tick interval.
+    pub const TICK_INTERVAL: Duration = Duration::from_secs(1);
+    /// Manual pairing address resolution timeout.
+    pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+    /// Backoff after an `accept()` error (for example file descriptor exhaustion).
+    pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
+    /// Number of worker threads for the desktop/Android node runtime wrappers.
+    pub const RUNTIME_WORKER_THREADS: usize = 2;
+}
+
+pub mod transfer {
+    use std::time::Duration;
+
+    /// How long a receiver waits for the sender's data connection after accepting.
+    pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Finished/failed/cancelled transfers stay visible in UI state this long.
+    pub const TERMINAL_TTL: Duration = Duration::from_secs(60);
+    /// Minimum spacing between progress state publications per transfer.
+    pub const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+    /// Maximum accepted file-name length in bytes (typical filesystem limit).
+    pub const MAX_FILE_NAME_LEN: usize = 255;
+    /// Maximum accepted transfer identifier length in bytes.
+    pub const MAX_TRANSFER_ID_LEN: usize = 128;
+    /// Maximum number of collision suffixes tried before falling back to a token.
+    pub const MAX_COLLISION_SUFFIX: u32 = 10_000;
+}
+
+pub mod stream {
+    use std::time::Duration;
+
+    /// How long a receiver waits for the sender's media connection.
+    pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How long a sender waits for the peer's `StreamResponse`.
+    pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+    /// Finished/failed streams stay visible in UI state this long.
+    pub const FINISHED_TTL: Duration = Duration::from_secs(60);
+    /// Maximum terminal stream rows retained in state.
+    pub const MAX_TERMINAL_ENTRIES: usize = 16;
+    /// Bounded queue between the media reader task and the playback tick.
+    pub const PACKET_CHANNEL_CAPACITY: usize = 64;
+    /// Bounded capture-frame queue per outgoing stream.
+    pub const SINK_CHANNEL_CAPACITY: usize = 32;
+    /// Audio channels negotiated when a caller does not specify one.
+    pub const DEFAULT_AUDIO_CHANNELS: u8 = 2;
+    /// Opus channel bounds accepted by the core.
+    pub const MIN_AUDIO_CHANNELS: u8 = 1;
+    pub const MAX_AUDIO_CHANNELS: u8 = 2;
+    /// Codec identifiers used in `StreamRequest`.
+    pub const AUDIO_CODEC: &str = "opus";
+    pub const VIDEO_CODEC: &str = "jpeg";
+    /// Maximum stream identifier length in bytes.
+    pub const MAX_STREAM_ID_LEN: usize = 64;
+    /// Wire header sizes for media frames.
+    pub const AUDIO_HEADER_BYTES: usize = 6;
+    pub const VIDEO_HEADER_BYTES: usize = 12;
+    /// Capabilities advertised in `Hello` for the media features.
+    pub const CAPABILITIES: u32 =
+        crate::protocol::CAP_AUDIO_CAST | crate::protocol::CAP_SCREEN_CAST;
+}

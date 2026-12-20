@@ -26,10 +26,51 @@ pub fn validate_url(url: &str) -> Result<()> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .ok_or_else(|| Error::InvalidInput("only http/https URLs are allowed".into()))?;
-    if rest.is_empty() || rest.starts_with('/') {
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(Error::InvalidInput("URL has no host".into()));
+    }
+    if authority.contains('@') {
+        return Err(Error::InvalidInput("URLs with credentials are not allowed".into()));
+    }
+    if authority.contains('\\') {
+        return Err(Error::InvalidInput("URL authority contains an invalid character".into()));
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err(Error::InvalidInput("URL has an unterminated IPv6 host".into()));
+        };
+        let after = &bracketed[end + 1..];
+        if !after.is_empty() && !valid_port_suffix(after) {
+            return Err(Error::InvalidInput("URL port is invalid".into()));
+        }
+        &bracketed[..end]
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        if host.contains(':') {
+            return Err(Error::InvalidInput("URL host is invalid".into()));
+        }
+        if let Some(port) = port {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::InvalidInput("URL port is invalid".into()));
+            }
+        }
+        host
+    };
+    if host.is_empty() || host.chars().all(|c| c == '.') {
         return Err(Error::InvalidInput("URL has no host".into()));
     }
     Ok(())
+}
+
+fn valid_port_suffix(after_bracket: &str) -> bool {
+    after_bracket
+        .strip_prefix(':')
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Validate an optional lock PIN. Empty or whitespace-only PINs are rejected.
@@ -72,6 +113,21 @@ mod tests {
         assert!(validate_url("ftp://example.com").is_err());
         assert!(validate_url("https://example.com/a b").is_err());
         assert!(validate_url("https:///nohost").is_err());
+        assert!(validate_url("https://user:pass@example.com").is_err());
+        assert!(validate_url("https://user@example.com").is_err());
+        assert!(validate_url("https://?query=1").is_err());
+        assert!(validate_url("https://#fragment").is_err());
+        assert!(validate_url("https://:443").is_err());
+        assert!(validate_url("https://example.com:abc").is_err());
+        assert!(validate_url("https://[::1").is_err());
+        assert!(validate_url("https://example.com:8080/a").is_ok());
+    }
+
+    #[test]
+    fn accepts_ipv6_authority_and_paths() {
+        assert!(validate_url("https://[::1]:8080/path").is_ok());
+        assert!(validate_url("https://example.com").is_ok());
+        assert!(validate_url("https://example.com?x=1").is_ok());
     }
 
     #[test]

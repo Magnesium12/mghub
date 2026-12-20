@@ -14,14 +14,15 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use base64::Engine as _;
 use mghub_core::clipboard::{validate_text, MAX_CLIPBOARD_BYTES};
 use mghub_core::Node;
 
+use crate::config::adapters;
+
 /// How often X11 polls the clipboard for local changes.
-const X11_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const X11_POLL_INTERVAL: std::time::Duration = adapters::CLIPBOARD_X11_POLL_INTERVAL;
 
 enum BridgeEvent {
     /// New clipboard text produced locally and ready to send to peers.

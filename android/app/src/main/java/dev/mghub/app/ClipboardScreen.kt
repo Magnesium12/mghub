@@ -32,7 +32,6 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import uniffi.mghub_ffi.HubState
 
 
@@ -70,8 +69,8 @@ internal fun ClipboardScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(UiConfig.SCREEN_PADDING),
+            verticalArrangement = Arrangement.spacedBy(UiConfig.SECTION_SPACING),
         ) {
             if (banner != null) ErrorBanner(banner)
 
@@ -85,7 +84,7 @@ internal fun ClipboardScreen(
                 )
                 Button(
                     onClick = { onSendText(sharedText) },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().height(UiConfig.BUTTON_HEIGHT),
                 ) {
                     Text("Send shared text")
                 }
@@ -94,7 +93,7 @@ internal fun ClipboardScreen(
             if (state == null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING),
                 ) {
                     CircularProgressIndicator()
                     Text("Starting hub…")
@@ -110,7 +109,7 @@ internal fun ClipboardScreen(
                         onSendText(text)
                     }
                 },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().height(UiConfig.BUTTON_HEIGHT),
                 enabled = state != null,
             ) {
                 Text("Send this device's clipboard")
@@ -144,7 +143,7 @@ internal fun ClipboardScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(UiConfig.FIELD_SPACING))
         }
     }
 }
@@ -159,17 +158,17 @@ private fun ClipboardCard(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(UiConfig.CARD_CORNER_RADIUS),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(UiConfig.CARD_PADDING)) {
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(text = title, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(UiConfig.FIELD_SPACING))
             SelectionContainer {
                 Text(
                     text = text,
@@ -178,7 +177,7 @@ private fun ClipboardCard(
                 )
             }
             if (showCopy) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(UiConfig.FIELD_SPACING))
                 TextButton(onClick = onCopy) { Text("Copy") }
             }
         }

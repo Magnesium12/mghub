@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 use self::store::{OutgoingFile, TransferEntry, TransferPeer};
 use self::stream::{run_receive_task, run_send_task};
 use super::{Supervisor, TrustedConn};
+use crate::config::transfer as cfg;
 use crate::error::{Error, Result};
 use crate::protocol::{Message, TransferCancel, TransferOffer, TransferResponse};
 use crate::state::{TransferDirection, TransferStatus};
@@ -41,11 +42,11 @@ use crate::trust::PERM_FILES;
 pub(crate) use self::store::TransferStore;
 
 /// How long a receiver waits for the sender's data connection after accepting.
-const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TRANSFER_CONNECT_TIMEOUT: Duration = cfg::CONNECT_TIMEOUT;
 /// Finished/failed/cancelled transfers stay visible in UI state this long.
-const TRANSFER_TERMINAL_TTL: Duration = Duration::from_secs(60);
+pub(super) const TRANSFER_TERMINAL_TTL: Duration = cfg::TERMINAL_TTL;
 /// Minimum spacing between progress state publications per transfer.
-const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const PROGRESS_PUBLISH_INTERVAL: Duration = cfg::PROGRESS_PUBLISH_INTERVAL;
 
 /// Final result reported by a background stream task.
 pub(super) enum TransferOutcome {
@@ -303,6 +304,7 @@ impl Supervisor {
         let Some(entry) = self.transfers.get(transfer_id) else {
             return;
         };
+        let expected_pin = entry.peer.pin.clone();
         let Some(file_path) = entry.local_path.clone() else {
             self.fail_transfer(transfer_id, "Missing source file".into());
             return;
@@ -312,6 +314,7 @@ impl Supervisor {
         let task = tokio::spawn(run_send_task(
             self.client_config.clone(),
             addr,
+            expected_pin,
             transfer_id.to_string(),
             file_path,
             file_size,

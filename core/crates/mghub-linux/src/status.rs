@@ -5,12 +5,13 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use mghub_core::state::DeviceStatus;
 use mghub_core::Node;
 
-const REPORT_INTERVAL: Duration = Duration::from_secs(30);
+use crate::config::adapters;
+
+const REPORT_INTERVAL: std::time::Duration = adapters::STATUS_REPORT_INTERVAL;
 
 /// Start periodic status polling and core updates.
 pub fn start(node: Arc<Node>, rt: tokio::runtime::Handle) {

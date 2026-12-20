@@ -5,12 +5,15 @@
 //!
 //! Usage: `mghub [--dir PATH] [--name NAME] [--no-mdns]`
 
+mod audio;
 mod clipboard;
+mod config;
 mod find_alert;
 mod lock;
 mod notifications;
 mod qr_view;
 mod status;
+mod streams;
 mod transfer_actions;
 mod transfer_ui;
 mod ui;
@@ -18,12 +21,14 @@ mod urls;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::glib;
+use mghub_core::config::engine as engine_config;
 use mghub_core::{Node, NodeConfig};
 use tracing_subscriber::EnvFilter;
+
+use crate::config::adapters as adapter_config;
 
 struct Args {
     dir: PathBuf,
@@ -82,7 +87,7 @@ fn main() -> glib::ExitCode {
 
     // Private runtime for all networking; the GTK loop stays single-threaded.
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(engine_config::RUNTIME_WORKER_THREADS)
         .thread_name("mghub")
         .enable_all()
         .build()
@@ -104,22 +109,38 @@ fn main() -> glib::ExitCode {
     urls::start(node.clone(), handle.clone());
     status::start(node.clone(), handle.clone());
 
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let media = streams::MediaHub::new(node.clone(), ui_tx.clone());
+    node.set_media_listener(media.clone());
+
     let app = adw::Application::builder()
         .application_id("dev.mghub.Linux")
         .build();
     {
         let node = node.clone();
         let handle = handle.clone();
+        let media = media.clone();
+        let ui_tx = ui_tx.clone();
+        let ui_rx = ui_rx.clone();
         app.connect_activate(move |app| {
-            let (ui_tx, ui_rx) = async_channel::unbounded();
             // Returned Ui is kept alive by widgets/callbacks and the local task.
-            let _ui = ui::build(app, node.clone(), handle.clone(), ui_tx, ui_rx);
+            let _ui = ui::build(
+                app,
+                node.clone(),
+                handle.clone(),
+                media.clone(),
+                ui_tx.clone(),
+                ui_rx.clone(),
+            );
         });
     }
 
     // Pass only the program name: our own flags were already parsed above.
     let exit = app.run_with_args(&["mghub"]);
+    media.shutdown();
     runtime.block_on(node.shutdown());
-    runtime.shutdown_timeout(Duration::from_millis(500));
+    runtime.shutdown_timeout(std::time::Duration::from_millis(
+        adapter_config::RUNTIME_SHUTDOWN_TIMEOUT_MS,
+    ));
     exit
 }

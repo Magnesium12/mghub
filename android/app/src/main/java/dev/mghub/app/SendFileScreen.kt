@@ -24,7 +24,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import uniffi.mghub_ffi.HubState
 import java.io.File
 
@@ -81,7 +80,7 @@ private fun SharedFileSummary(file: File) {
         color = MaterialTheme.colorScheme.surfaceVariant,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = UiConfig.SECTION_START_PADDING, vertical = UiConfig.CARD_VERTICAL_PADDING)) {
             Text(
                 text = "Selected file",
                 style = MaterialTheme.typography.labelMedium,
@@ -105,7 +104,7 @@ private fun StartingHubHint() {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             CircularProgressIndicator()
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(UiConfig.CONTENT_PADDING))
             Text("Starting hub…", style = MaterialTheme.typography.bodyMedium)
         }
     }

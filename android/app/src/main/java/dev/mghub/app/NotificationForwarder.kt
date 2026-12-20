@@ -34,14 +34,16 @@ class NotificationForwarder : NotificationListenerService() {
         if (title.isBlank() && body.isBlank()) return
 
         val node = HubService.node ?: return
-        val appName = appLabel(packageId)
+        val appName = truncateUtf8(appLabel(packageId), AppConfig.NOTIFICATION_APP_NAME_MAX)
+        val boundedTitle = truncateUtf8(title, AppConfig.NOTIFICATION_TITLE_MAX)
+        val boundedBody = truncateUtf8(body, AppConfig.NOTIFICATION_BODY_MAX)
         scope.launch {
             runCatching {
                 node.sendNotification(
                     packageId,
                     appName,
-                    title.take(1024),
-                    body.take(4096),
+                    boundedTitle,
+                    boundedBody,
                 )
             }
         }

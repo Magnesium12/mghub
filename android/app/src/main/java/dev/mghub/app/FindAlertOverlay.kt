@@ -23,11 +23,11 @@ import androidx.compose.ui.unit.dp
 internal fun FindAlertOverlay(peerName: String, onStop: () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = Color(0xFF101418),
-        contentColor = Color.White,
+        color = UiConfig.FIND_ALERT_BACKGROUND,
+        contentColor = UiConfig.FIND_ALERT_FOREGROUND,
     ) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(32.dp),
+            modifier = Modifier.fillMaxSize().padding(UiConfig.FIND_ALERT_PADDING),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
@@ -36,13 +36,13 @@ internal fun FindAlertOverlay(peerName: String, onStop: () -> Unit) {
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
             )
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(UiConfig.CONTENT_PADDING))
             Text(
                 text = "$peerName is looking for this device",
                 style = MaterialTheme.typography.titleLarge,
                 textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(UiConfig.PAIR_ACTION_SPACING))
             Button(onClick = onStop) {
                 Text("Stop")
             }

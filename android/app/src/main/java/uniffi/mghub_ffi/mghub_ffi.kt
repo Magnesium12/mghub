@@ -715,8 +715,36 @@ internal open class UniffiForeignFutureResultVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceMediaListenerMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`streamId`: RustBuffer.ByValue,`pcm`: RustBuffer.ByValue,`sampleRate`: Int,`channels`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceMediaListenerMethod1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`streamId`: RustBuffer.ByValue,`jpeg`: RustBuffer.ByValue,`width`: Int,`height`: Int,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceStateListenerMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "onAudioFrame", "onVideoFrame")
+internal open class UniffiVTableCallbackInterfaceMediaListener(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `onAudioFrame`: UniffiCallbackInterfaceMediaListenerMethod0? = null,
+    @JvmField internal var `onVideoFrame`: UniffiCallbackInterfaceMediaListenerMethod1? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `onAudioFrame`: UniffiCallbackInterfaceMediaListenerMethod0? = null,
+        `onVideoFrame`: UniffiCallbackInterfaceMediaListenerMethod1? = null,
+    ): UniffiVTableCallbackInterfaceMediaListener(`uniffiFree`,`uniffiClone`,`onAudioFrame`,`onVideoFrame`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceMediaListener) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `onAudioFrame` = other.`onAudioFrame`
+        `onVideoFrame` = other.`onVideoFrame`
+    }
+
 }
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "onState")
 internal open class UniffiVTableCallbackInterfaceStateListener(
@@ -764,6 +792,10 @@ internal object IntegrityCheckingUniffiLib {
     internal fun ensureInitialized() = Unit
     external fun uniffi_mghub_ffi_checksum_func_qr_matrix(
     ): Int
+    external fun uniffi_mghub_ffi_checksum_method_medialistener_on_audio_frame(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_medialistener_on_video_frame(
+    ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_begin_pairing(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_cancel_pairing(
@@ -779,6 +811,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_pair_manual(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_pair_with_payload(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_push_audio_frame(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_push_video_frame(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_respond_lock_request(
     ): Int
@@ -806,13 +842,19 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_lock_requires_confirmation(
     ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_media_listener(
+    ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_notification_app_blocked(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_set_permission(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_shutdown(
     ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_start_stream(
+    ): Int
     external fun uniffi_mghub_ffi_checksum_method_mghubnode_state(
+    ): Int
+    external fun uniffi_mghub_ffi_checksum_method_mghubnode_stop_stream(
     ): Int
     external fun uniffi_mghub_ffi_checksum_method_statelistener_on_state(
     ): Int
@@ -835,11 +877,22 @@ internal object UniffiLib {
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "mghub_ffi"))
         uniffiEnsureInitialized()
+        uniffiCallbackInterfaceMediaListener.register(this)
         uniffiCallbackInterfaceStateListener.register(this)
         
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_mghub_ffi_fn_clone_medialistener(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_mghub_ffi_fn_free_medialistener(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_mghub_ffi_fn_init_callback_vtable_medialistener(`vtable`: UniffiVTableCallbackInterfaceMediaListener,
+    ): Unit
+    external fun uniffi_mghub_ffi_fn_method_medialistener_on_audio_frame(`ptr`: Long,`streamId`: RustBuffer.ByValue,`pcm`: RustBuffer.ByValue,`sampleRate`: Int,`channels`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_mghub_ffi_fn_method_medialistener_on_video_frame(`ptr`: Long,`streamId`: RustBuffer.ByValue,`jpeg`: RustBuffer.ByValue,`width`: Int,`height`: Int,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_mghub_ffi_fn_clone_mghubnode(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_mghub_ffi_fn_free_mghubnode(`handle`: Long,uniffi_out_err: Pointer, 
@@ -862,6 +915,10 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_pair_with_payload(`ptr`: Long,`payload`: RustBuffer.ByValue,
     ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_push_audio_frame(`ptr`: Long,`streamId`: RustBuffer.ByValue,`pcm`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_push_video_frame(`ptr`: Long,`streamId`: RustBuffer.ByValue,`jpeg`: RustBuffer.ByValue,`width`: Int,`height`: Int,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_mghub_ffi_fn_method_mghubnode_respond_lock_request(`ptr`: Long,`accept`: Byte,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_mghub_ffi_fn_method_mghubnode_respond_transfer(`ptr`: Long,`transferId`: RustBuffer.ByValue,`accept`: Byte,`saveDir`: RustBuffer.ByValue,
@@ -888,14 +945,20 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_set_lock_requires_confirmation(`ptr`: Long,`enabled`: Byte,
     ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_set_media_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_mghub_ffi_fn_method_mghubnode_set_notification_app_blocked(`ptr`: Long,`app`: RustBuffer.ByValue,`blocked`: Byte,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_set_permission(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`permission`: Int,`enabled`: Byte,
     ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_shutdown(`ptr`: Long,
     ): Long
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_start_stream(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`channels`: RustBuffer.ByValue,`sampleRate`: RustBuffer.ByValue,`width`: RustBuffer.ByValue,`height`: RustBuffer.ByValue,
+    ): Long
     external fun uniffi_mghub_ffi_fn_method_mghubnode_state(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_mghub_ffi_fn_method_mghubnode_stop_stream(`ptr`: Long,`streamId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_mghub_ffi_fn_clone_statelistener(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_mghub_ffi_fn_free_statelistener(`handle`: Long,uniffi_out_err: Pointer, 
@@ -1028,6 +1091,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_mghub_ffi_checksum_func_qr_matrix() and 0xFFFF) != 13004) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_mghub_ffi_checksum_method_medialistener_on_audio_frame() and 0xFFFF) != 1063) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_medialistener_on_video_frame() and 0xFFFF) != 17248) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_begin_pairing() and 0xFFFF) != 12432) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1050,6 +1119,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_pair_with_payload() and 0xFFFF) != 21966) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_push_audio_frame() and 0xFFFF) != 1293) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_push_video_frame() and 0xFFFF) != 1354) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_respond_lock_request() and 0xFFFF) != 51727) {
@@ -1091,6 +1166,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_lock_requires_confirmation() and 0xFFFF) != 54412) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_media_listener() and 0xFFFF) != 46572) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_set_notification_app_blocked() and 0xFFFF) != 23921) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1100,7 +1178,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_shutdown() and 0xFFFF) != 55238) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_start_stream() and 0xFFFF) != 17024) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_state() and 0xFFFF) != 55067) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_mghub_ffi_checksum_method_mghubnode_stop_stream() and 0xFFFF) != 61997) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_mghub_ffi_checksum_method_statelistener_on_state() and 0xFFFF) != 15275) {
@@ -1637,6 +1721,384 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 /**
+ * Implemented on the platform side to play back decoded audio and present
+ * received screen frames. Callbacks arrive on a core worker thread; they must
+ * enqueue quickly and never block on audio-device or UI I/O.
+ */
+public interface MediaListener {
+    
+    /**
+     * One decoded 20 ms frame of interleaved PCM16 little-endian audio.
+     */
+    fun `onAudioFrame`(`streamId`: kotlin.String, `pcm`: kotlin.ByteArray, `sampleRate`: kotlin.UInt, `channels`: kotlin.UByte)
+    
+    /**
+     * One JPEG screen frame with its pixel dimensions.
+     */
+    fun `onVideoFrame`(`streamId`: kotlin.String, `jpeg`: kotlin.ByteArray, `width`: kotlin.UInt, `height`: kotlin.UInt)
+    
+    companion object
+}
+
+/**
+ * Implemented on the platform side to play back decoded audio and present
+ * received screen frames. Callbacks arrive on a core worker thread; they must
+ * enqueue quickly and never block on audio-device or UI I/O.
+ */
+open class MediaListenerImpl: Disposable, AutoCloseable, MediaListener
+{
+
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    /**
+     * @suppress
+     *
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the handle being freed concurrently.
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_mghub_ffi_fn_free_medialistener(handle, status)
+            }
+        }
+    }
+
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_mghub_ffi_fn_clone_medialistener(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
+        }
+    }
+
+    
+    /**
+     * One decoded 20 ms frame of interleaved PCM16 little-endian audio.
+     */override fun `onAudioFrame`(`streamId`: kotlin.String, `pcm`: kotlin.ByteArray, `sampleRate`: kotlin.UInt, `channels`: kotlin.UByte)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_medialistener_on_audio_frame(
+        it,
+        
+        FfiConverterString.lower(`streamId`),
+        FfiConverterByteArray.lower(`pcm`),
+        FfiConverterUInt.lower(`sampleRate`),
+        FfiConverterUByte.lower(`channels`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * One JPEG screen frame with its pixel dimensions.
+     */override fun `onVideoFrame`(`streamId`: kotlin.String, `jpeg`: kotlin.ByteArray, `width`: kotlin.UInt, `height`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_medialistener_on_video_frame(
+        it,
+        
+        FfiConverterString.lower(`streamId`),
+        FfiConverterByteArray.lower(`jpeg`),
+        FfiConverterUInt.lower(`width`),
+        FfiConverterUInt.lower(`height`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+
+
+    
+    
+    /**
+     * @suppress
+     */
+    companion object
+    
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceMediaListener {
+    internal object `onAudioFrame`: UniffiCallbackInterfaceMediaListenerMethod0 {
+        override fun callback(`uniffiHandle`: Long,`streamId`: RustBuffer.ByValue,`pcm`: RustBuffer.ByValue,`sampleRate`: Int,`channels`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMediaListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAudioFrame`(
+                    FfiConverterString.lift(`streamId`),
+                    FfiConverterByteArray.lift(`pcm`),
+                    FfiConverterUInt.lift(`sampleRate`),
+                    FfiConverterUByte.lift(`channels`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onVideoFrame`: UniffiCallbackInterfaceMediaListenerMethod1 {
+        override fun callback(`uniffiHandle`: Long,`streamId`: RustBuffer.ByValue,`jpeg`: RustBuffer.ByValue,`width`: Int,`height`: Int,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMediaListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onVideoFrame`(
+                    FfiConverterString.lift(`streamId`),
+                    FfiConverterByteArray.lift(`jpeg`),
+                    FfiConverterUInt.lift(`width`),
+                    FfiConverterUInt.lift(`height`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeMediaListener.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeMediaListener.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceMediaListener.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `onAudioFrame`,
+        `onVideoFrame`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_mghub_ffi_fn_init_callback_vtable_medialistener(vtable)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMediaListener: FfiConverter<MediaListener, Long> {
+    internal val handleMap = UniffiHandleMap<MediaListener>()
+
+    override fun lower(value: MediaListener): Long {
+        if (value is MediaListenerImpl) {
+             // Rust-implemented object.  Clone the handle and return it
+            return value.uniffiCloneHandle()
+         } else {
+            // Kotlin object, generate a new vtable handle and return that.
+            return handleMap.insert(value)
+         }
+    }
+
+    override fun lift(value: Long): MediaListener {
+        if ((value and 1.toLong()) == 0.toLong()) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return MediaListenerImpl(UniffiWithHandle, value)
+        } else {
+            // Kotlin-generated handle, get the object from the handle map
+            return handleMap.remove(value)
+        }
+    }
+
+    override fun read(buf: ByteBuffer): MediaListener {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: MediaListener) = 8UL
+
+    override fun write(value: MediaListener, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a handle
+// to the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its handle should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the handle, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
  * A running mghub node. Create one with [`MghubNode::new`], attach a listener
  * with [`MghubNode::set_listener`], and call [`MghubNode::shutdown`] when the
  * owning service stops.
@@ -1683,6 +2145,16 @@ public interface MghubNodeInterface {
      * Join a host from a scanned or pasted pairing URI.
      */
     suspend fun `pairWithPayload`(`payload`: kotlin.String)
+    
+    /**
+     * Queue captured PCM16 little-endian audio (48 kHz) for an outgoing stream.
+     */
+    fun `pushAudioFrame`(`streamId`: kotlin.String, `pcm`: kotlin.ByteArray)
+    
+    /**
+     * Queue one JPEG screen frame for an outgoing video stream.
+     */
+    fun `pushVideoFrame`(`streamId`: kotlin.String, `jpeg`: kotlin.ByteArray, `width`: kotlin.UInt, `height`: kotlin.UInt)
     
     /**
      * Approve or decline a remote lock waiting for local confirmation.
@@ -1757,6 +2229,12 @@ public interface MghubNodeInterface {
     suspend fun `setLockRequiresConfirmation`(`enabled`: kotlin.Boolean)
     
     /**
+     * Install (or replace) the platform media listener that plays decoded
+     * audio and consumes received screen frames.
+     */
+    fun `setMediaListener`(`listener`: MediaListener)
+    
+    /**
      * Block or unblock a sender-side app identifier from notification forwarding.
      */
     suspend fun `setNotificationAppBlocked`(`app`: kotlin.String, `blocked`: kotlin.Boolean)
@@ -1772,9 +2250,20 @@ public interface MghubNodeInterface {
     suspend fun `shutdown`()
     
     /**
+     * Request a one-way audio or screen stream to a paired online device.
+     * Returns the new stream id immediately; acceptance arrives in state.
+     */
+    suspend fun `startStream`(`deviceId`: kotlin.String, `kind`: StreamKind, `channels`: kotlin.UByte?, `sampleRate`: kotlin.UInt?, `width`: kotlin.UInt?, `height`: kotlin.UInt?): kotlin.String
+    
+    /**
      * Latest state snapshot (also pushed to the listener after changes).
      */
     fun `state`(): HubState
+    
+    /**
+     * Stop a pending or active stream and notify the peer.
+     */
+    fun `stopStream`(`streamId`: kotlin.String)
     
     companion object
 }
@@ -2059,6 +2548,44 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
         MghubException.ErrorHandler,
     )
     }
+
+    
+    /**
+     * Queue captured PCM16 little-endian audio (48 kHz) for an outgoing stream.
+     */
+    @Throws(MghubException::class)override fun `pushAudioFrame`(`streamId`: kotlin.String, `pcm`: kotlin.ByteArray)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MghubException) { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_push_audio_frame(
+        it,
+        
+        FfiConverterString.lower(`streamId`),
+        FfiConverterByteArray.lower(`pcm`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Queue one JPEG screen frame for an outgoing video stream.
+     */
+    @Throws(MghubException::class)override fun `pushVideoFrame`(`streamId`: kotlin.String, `jpeg`: kotlin.ByteArray, `width`: kotlin.UInt, `height`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MghubException) { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_push_video_frame(
+        it,
+        
+        FfiConverterString.lower(`streamId`),
+        FfiConverterByteArray.lower(`jpeg`),
+        FfiConverterUInt.lower(`width`),
+        FfiConverterUInt.lower(`height`),_status)
+}
+    }
+    
+    
 
     
     /**
@@ -2395,6 +2922,23 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
 
     
     /**
+     * Install (or replace) the platform media listener that plays decoded
+     * audio and consumes received screen frames.
+     */override fun `setMediaListener`(`listener`: MediaListener)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_set_media_listener(
+        it,
+        
+        FfiConverterTypeMediaListener.lower(`listener`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Block or unblock a sender-side app identifier from notification forwarding.
      */
     @Throws(MghubException::class)
@@ -2474,6 +3018,37 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
 
     
     /**
+     * Request a one-way audio or screen stream to a paired online device.
+     * Returns the new stream id immediately; acceptance arrives in state.
+     */
+    @Throws(MghubException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `startStream`(`deviceId`: kotlin.String, `kind`: StreamKind, `channels`: kotlin.UByte?, `sampleRate`: kotlin.UInt?, `width`: kotlin.UInt?, `height`: kotlin.UInt?) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_start_stream(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterTypeStreamKind.lower(`kind`),
+        FfiConverterOptionalUByte.lower(`channels`),
+        FfiConverterOptionalUInt.lower(`sampleRate`),
+        FfiConverterOptionalUInt.lower(`width`),
+        FfiConverterOptionalUInt.lower(`height`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_mghub_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_mghub_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        MghubException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Latest state snapshot (also pushed to the listener after changes).
      */override fun `state`(): HubState {
             return FfiConverterTypeHubState.lift(
@@ -2486,6 +3061,22 @@ open class MghubNode: Disposable, AutoCloseable, MghubNodeInterface
     }
     )
     }
+    
+
+    
+    /**
+     * Stop a pending or active stream and notify the peer.
+     */override fun `stopStream`(`streamId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_mghub_ffi_fn_method_mghubnode_stop_stream(
+        it,
+        
+        FfiConverterString.lower(`streamId`),_status)
+}
+    }
+    
     
 
     
@@ -3102,6 +3693,11 @@ data class HubState (
     , 
     var `transfers`: List<TransferInfo>
     , 
+    /**
+     * Active and recently finished audio/video streams.
+     */
+    var `streams`: List<StreamInfo>
+    , 
     var `clipboard`: ClipboardInfo?
     , 
     var `notification`: NotificationInfo?
@@ -3148,6 +3744,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.read(buf),
             FfiConverterSequenceTypeDeviceInfo.read(buf),
             FfiConverterSequenceTypeTransferInfo.read(buf),
+            FfiConverterSequenceTypeStreamInfo.read(buf),
             FfiConverterOptionalTypeClipboardInfo.read(buf),
             FfiConverterOptionalTypeNotificationInfo.read(buf),
             FfiConverterOptionalTypeLockPromptInfo.read(buf),
@@ -3171,6 +3768,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.allocationSize(value.`devices`) +
             FfiConverterSequenceTypeDeviceInfo.allocationSize(value.`nearby`) +
             FfiConverterSequenceTypeTransferInfo.allocationSize(value.`transfers`) +
+            FfiConverterSequenceTypeStreamInfo.allocationSize(value.`streams`) +
             FfiConverterOptionalTypeClipboardInfo.allocationSize(value.`clipboard`) +
             FfiConverterOptionalTypeNotificationInfo.allocationSize(value.`notification`) +
             FfiConverterOptionalTypeLockPromptInfo.allocationSize(value.`lockPrompt`) +
@@ -3193,6 +3791,7 @@ public object FfiConverterTypeHubState: FfiConverterRustBuffer<HubState> {
             FfiConverterSequenceTypeDeviceInfo.write(value.`devices`, buf)
             FfiConverterSequenceTypeDeviceInfo.write(value.`nearby`, buf)
             FfiConverterSequenceTypeTransferInfo.write(value.`transfers`, buf)
+            FfiConverterSequenceTypeStreamInfo.write(value.`streams`, buf)
             FfiConverterOptionalTypeClipboardInfo.write(value.`clipboard`, buf)
             FfiConverterOptionalTypeNotificationInfo.write(value.`notification`, buf)
             FfiConverterOptionalTypeLockPromptInfo.write(value.`lockPrompt`, buf)
@@ -3470,6 +4069,104 @@ public object FfiConverterTypeQrCode: FfiConverterRustBuffer<QrCode> {
     override fun write(value: QrCode, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`size`, buf)
             FfiConverterByteArray.write(value.`modules`, buf)
+    }
+}
+
+
+
+/**
+ * An audio or screen stream shown in the UI.
+ */
+data class StreamInfo (
+    var `id`: kotlin.String
+    , 
+    var `peerId`: kotlin.String
+    , 
+    var `peerName`: kotlin.String
+    , 
+    var `kind`: StreamKind
+    , 
+    var `direction`: StreamDirection
+    , 
+    var `status`: StreamStatus
+    , 
+    /**
+     * Human-readable failure reason, when `status` is failed.
+     */
+    var `error`: kotlin.String?
+    , 
+    /**
+     * Video source dimensions, when known.
+     */
+    var `width`: kotlin.UInt?
+    , 
+    var `height`: kotlin.UInt?
+    , 
+    /**
+     * Audio channel count, when known.
+     */
+    var `channels`: kotlin.UByte?
+    , 
+    /**
+     * Audio sample rate in Hz, when known.
+     */
+    var `sampleRate`: kotlin.UInt?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStreamInfo: FfiConverterRustBuffer<StreamInfo> {
+    override fun read(buf: ByteBuffer): StreamInfo {
+        return StreamInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeStreamKind.read(buf),
+            FfiConverterTypeStreamDirection.read(buf),
+            FfiConverterTypeStreamStatus.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUByte.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: StreamInfo) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`peerName`) +
+            FfiConverterTypeStreamKind.allocationSize(value.`kind`) +
+            FfiConverterTypeStreamDirection.allocationSize(value.`direction`) +
+            FfiConverterTypeStreamStatus.allocationSize(value.`status`) +
+            FfiConverterOptionalString.allocationSize(value.`error`) +
+            FfiConverterOptionalUInt.allocationSize(value.`width`) +
+            FfiConverterOptionalUInt.allocationSize(value.`height`) +
+            FfiConverterOptionalUByte.allocationSize(value.`channels`) +
+            FfiConverterOptionalUInt.allocationSize(value.`sampleRate`)
+    )
+
+    override fun write(value: StreamInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`peerName`, buf)
+            FfiConverterTypeStreamKind.write(value.`kind`, buf)
+            FfiConverterTypeStreamDirection.write(value.`direction`, buf)
+            FfiConverterTypeStreamStatus.write(value.`status`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+            FfiConverterOptionalUInt.write(value.`width`, buf)
+            FfiConverterOptionalUInt.write(value.`height`, buf)
+            FfiConverterOptionalUByte.write(value.`channels`, buf)
+            FfiConverterOptionalUInt.write(value.`sampleRate`, buf)
     }
 }
 
@@ -3756,6 +4453,125 @@ public object FfiConverterTypePairingState : FfiConverterRustBuffer<PairingState
 
 
 /**
+ * Direction of a media stream relative to this device.
+ */
+
+enum class StreamDirection {
+    
+    SEND,
+    RECEIVE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStreamDirection: FfiConverterRustBuffer<StreamDirection> {
+    override fun read(buf: ByteBuffer) = try {
+        StreamDirection.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: StreamDirection) = 4UL
+
+    override fun write(value: StreamDirection, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * Kind of one-way media stream.
+ */
+
+enum class StreamKind {
+    
+    /**
+     * Opus-encoded audio at 48 kHz / 20 ms frames.
+     */
+    AUDIO,
+    /**
+     * JPEG-encoded screen frames.
+     */
+    VIDEO;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStreamKind: FfiConverterRustBuffer<StreamKind> {
+    override fun read(buf: ByteBuffer) = try {
+        StreamKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: StreamKind) = 4UL
+
+    override fun write(value: StreamKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * Lifecycle of a media stream.
+ */
+
+enum class StreamStatus {
+    
+    PENDING,
+    ACTIVE,
+    ENDED,
+    FAILED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStreamStatus: FfiConverterRustBuffer<StreamStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        StreamStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: StreamStatus) = 4UL
+
+    override fun write(value: StreamStatus, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
  * Direction of a file transfer relative to this device.
  */
 
@@ -3858,6 +4674,38 @@ public object FfiConverterOptionalUByte: FfiConverterRustBuffer<kotlin.UByte?> {
         } else {
             buf.put(1)
             FfiConverterUByte.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
+    override fun read(buf: ByteBuffer): kotlin.UInt? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUInt.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UInt?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UInt?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUInt.write(value, buf)
         }
     }
 }
@@ -4202,6 +5050,34 @@ public object FfiConverterSequenceTypeDeviceInfo: FfiConverterRustBuffer<List<De
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeDeviceInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeStreamInfo: FfiConverterRustBuffer<List<StreamInfo>> {
+    override fun read(buf: ByteBuffer): List<StreamInfo> {
+        val len = buf.getInt()
+        return List<StreamInfo>(len) {
+            FfiConverterTypeStreamInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<StreamInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeStreamInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<StreamInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeStreamInfo.write(it, buf)
         }
     }
 }

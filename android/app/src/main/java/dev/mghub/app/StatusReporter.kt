@@ -15,7 +15,7 @@ import uniffi.mghub_ffi.MghubNode
  * broadcasts changes to connected peers for the device list.
  */
 object StatusReporter {
-    private const val INTERVAL_MS = 30_000L
+    private const val INTERVAL_MS = AppConfig.STATUS_INTERVAL_MS
 
     fun start(context: Context, scope: CoroutineScope, node: MghubNode) {
         val app = context.applicationContext

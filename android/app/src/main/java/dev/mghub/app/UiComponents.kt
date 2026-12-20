@@ -16,7 +16,12 @@ internal fun SectionHeader(title: String) {
         text = title,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 4.dp),
+        modifier = Modifier.padding(
+            start = UiConfig.SECTION_START_PADDING,
+            end = UiConfig.SECTION_START_PADDING,
+            top = UiConfig.SECTION_TOP_PADDING,
+            bottom = UiConfig.SMALL_SPACING,
+        ),
     )
 }
 
@@ -27,7 +32,10 @@ internal fun EmptyHint(text: String) {
         text = text,
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+        modifier = Modifier.padding(
+            horizontal = UiConfig.SECTION_START_PADDING,
+            vertical = UiConfig.EMPTY_HINT_VERTICAL_PADDING,
+        ),
     )
 }
 
@@ -42,7 +50,10 @@ fun ErrorBanner(message: String) {
         Text(
             text = message,
             style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier.padding(
+                horizontal = UiConfig.BANNER_PADDING_HORIZONTAL,
+                vertical = UiConfig.BANNER_PADDING_VERTICAL,
+            ),
         )
     }
 }

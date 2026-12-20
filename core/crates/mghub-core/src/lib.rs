@@ -18,6 +18,7 @@
 //! * [`actions`]   — remote lock/find/open-URL input validation
 //! * [`settings`]  — persisted local feature settings (filters, lock pin)
 //! * [`transfer`]  — streaming file chunks, SHA-256 checksums and safe paths
+//! * [`streaming`] — Opus audio/screen-stream codecs, framing and jitter buffer
 //! * [`transport`] — TLS 1.3 streams with pinned-key peer reports
 //! * [`discovery`] — mDNS/DNS-SD presence
 //! * [`engine`]    — the supervisor actor tying everything together
@@ -25,6 +26,7 @@
 
 pub mod actions;
 pub mod clipboard;
+pub mod config;
 pub mod discovery;
 pub mod engine;
 pub mod error;
@@ -35,6 +37,7 @@ pub mod protocol;
 pub mod qr;
 pub mod settings;
 pub mod state;
+pub mod streaming;
 pub mod transfer;
 pub mod transport;
 pub mod trust;

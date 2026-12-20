@@ -11,10 +11,14 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use crate::error::{Error, Result};
 use crate::state::DeviceStatus;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Largest control frame we are willing to read or write.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
+
+/// Optional capabilities advertised in [`Hello::capabilities`].
+pub const CAP_AUDIO_CAST: u32 = 1 << 0;
+pub const CAP_SCREEN_CAST: u32 = 1 << 1;
 
 /// Sent immediately on every connection, before any trust decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +104,53 @@ pub struct OpenUrl {
     pub url: String,
 }
 
+/// Kind of one-way media stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    /// Opus-encoded audio (48 kHz, 20 ms frames).
+    Audio,
+    /// JPEG-encoded screen frames.
+    Video,
+}
+
+/// Sender asks a paired peer to receive a media stream. The receiver answers
+/// with [`StreamResponse`]; when accepted the sender opens a dedicated TLS
+/// connection with [`StreamOpen`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamRequest {
+    pub stream_id: String,
+    pub kind: StreamKind,
+    /// Codec name: `opus` for audio, `jpeg` for video.
+    pub codec: String,
+    /// Audio channel count (1 or 2) for `StreamKind::Audio`.
+    pub channels: Option<u8>,
+    /// Audio sample rate in Hz for `StreamKind::Audio`.
+    pub sample_rate: Option<u32>,
+    /// Source dimensions for `StreamKind::Video`.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// Receiver's answer to a [`StreamRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamResponse {
+    pub stream_id: String,
+    pub accepted: bool,
+}
+
+/// Either side ends a media stream (or rejects a pending request).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStop {
+    pub stream_id: String,
+}
+
+/// First frame on a dedicated media-stream TLS connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamOpen {
+    pub stream_id: String,
+}
+
 /// Trailer sent on the data connection after all file chunks: carries the
 /// sender's SHA-256 so the receiver can verify what it wrote.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +189,15 @@ pub enum Message {
     OpenUrl(OpenUrl),
     /// Presence update carrying battery/network status, gated by `PERM_STATUS`.
     StatusUpdate(DeviceStatus),
+    /// Ask a paired peer to receive a media stream, gated by `PERM_AUDIO`
+    /// (audio) or `PERM_SCREEN` (video).
+    StreamRequest(StreamRequest),
+    /// Receiver's answer to a [`StreamRequest`].
+    StreamResponse(StreamResponse),
+    /// Either side ends a media stream.
+    StreamStop(StreamStop),
+    /// First frame on a dedicated media-stream connection.
+    StreamOpen(StreamOpen),
 }
 
 /// Encode and write one framed message.

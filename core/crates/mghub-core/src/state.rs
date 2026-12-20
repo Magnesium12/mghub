@@ -139,6 +139,53 @@ pub struct OpenUrlView {
     pub received_at: u64,
 }
 
+/// Kind of one-way media stream (shared with the wire protocol).
+pub use crate::protocol::StreamKind;
+
+/// Direction of a media stream relative to this device.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDirection {
+    /// This device captures and sends media to a peer.
+    Send,
+    /// A peer sends media to this device.
+    Receive,
+}
+
+/// Lifecycle of a media stream.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamStatus {
+    /// Request sent / awaiting the peer's answer (or data connection).
+    Pending,
+    /// Media is actively flowing.
+    Active,
+    /// Stopped normally by either side.
+    Ended,
+    /// Failed because of a network error, rejection or permission denial.
+    Failed,
+}
+
+/// A media stream shown in the UI (audio cast or screen stream).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamView {
+    pub id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub kind: StreamKind,
+    pub direction: StreamDirection,
+    pub status: StreamStatus,
+    /// Human-readable failure reason, when `status` is `Failed`.
+    pub error: Option<String>,
+    /// Video source dimensions, when known.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Audio channel count, when known.
+    pub channels: Option<u8>,
+    /// Audio sample rate in Hz, when known.
+    pub sample_rate: Option<u32>,
+}
+
 /// The active pairing interaction, if any.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -176,6 +223,8 @@ pub struct NodeState {
     pub find_request: Option<FindRequestView>,
     /// Most recent URL open request.
     pub open_url: Option<OpenUrlView>,
+    /// Active and recently finished audio/video streams.
+    pub streams: Vec<StreamView>,
     /// This device's own status as last pushed to peers.
     pub self_status: Option<DeviceStatus>,
     /// App identifiers blocked from notification forwarding on this device.

@@ -11,6 +11,8 @@ use gtk::Align;
 
 use mghub_core::state::{TransferDirection, TransferStatus, TransferView};
 
+use crate::config::ui as ui_config;
+
 /// Actions the transfer rows can trigger (implemented by `transfer_actions`).
 #[derive(Clone)]
 pub struct TransferCallbacks {
@@ -46,7 +48,7 @@ pub fn build_transfer_row(transfer: &TransferView, callbacks: &TransferCallbacks
 fn add_progress_bar(row: &adw::ActionRow, transfer: &TransferView) {
     let bar = gtk::ProgressBar::new();
     bar.set_fraction(percent(transfer) as f64 / 100.0);
-    bar.set_size_request(110, -1);
+    bar.set_size_request(ui_config::TRANSFER_PROGRESS_WIDTH, -1);
     bar.set_valign(Align::Center);
     row.add_suffix(&bar);
 }

@@ -95,7 +95,7 @@ fun sanitizeFileName(name: String): String {
             append(ch)
         }
     }.trim().let { if (it == "." || it == "..") "" else it }
-    val bounded = if (cleaned.length > 200) cleaned.take(200) else cleaned
+    val bounded = truncateUtf8(cleaned, AppConfig.FILE_NAME_MAX_BYTES)
     return bounded.ifEmpty { "file" }
 }
 

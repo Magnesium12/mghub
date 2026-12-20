@@ -10,10 +10,12 @@ use gtk::prelude::*;
 
 use mghub_core::qr::{encode, QrMatrix};
 
+use crate::config::ui;
+
 /// Size of the widget in logical pixels (square).
-const QR_SIZE: i32 = 280;
+const QR_SIZE: i32 = ui::QR_SIZE;
 /// Quiet zone around the code, in modules (spec recommends 4).
-const QUIET_ZONE: usize = 4;
+const QUIET_ZONE: usize = ui::QR_QUIET_ZONE;
 
 struct Inner {
     matrix: Option<QrMatrix>,
@@ -58,7 +60,7 @@ fn draw(cr: &cairo::Context, width: i32, height: i32, matrix: Option<&QrMatrix>)
     let h = height as f64;
 
     // White background with rounded corners (QR scanners need the light field).
-    let radius = 18.0;
+    let radius = ui::QR_CORNER_RADIUS;
     rounded_rect(cr, 0.0, 0.0, w, h, radius);
     cr.set_source_rgb(1.0, 1.0, 1.0);
     let _ = cr.fill();

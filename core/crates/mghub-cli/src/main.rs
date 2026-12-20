@@ -14,7 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mghub_core::state::{NodeState, PairingUi, TransferDirection, TransferStatus};
+use mghub_core::config::engine as engine_config;
+use mghub_core::state::{
+    NodeState, PairingUi, StreamDirection, StreamKind, StreamStatus, TransferDirection,
+    TransferStatus,
+};
 use mghub_core::{Node, NodeConfig};
 use tracing_subscriber::EnvFilter;
 
@@ -67,8 +71,25 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(engine_config::RUNTIME_WORKER_THREADS)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("error: cannot start runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = runtime.block_on(run()) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), String> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -76,23 +97,15 @@ async fn main() {
         )
         .init();
 
-    let args = match parse_args() {
-        Ok(args) => args,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
-    };
+    let args = parse_args()?;
 
     let mut config = NodeConfig::new(&args.dir, &args.name);
     config.enable_mdns = args.mdns;
-    let node = match Node::start(config).await {
-        Ok(node) => Arc::new(node),
-        Err(e) => {
-            eprintln!("error: could not start node: {e}");
-            std::process::exit(1);
-        }
-    };
+    let node = Arc::new(
+        Node::start(config)
+            .await
+            .map_err(|e| format!("could not start node: {e}"))?,
+    );
 
     let initial = node.state();
     println!(
@@ -150,6 +163,7 @@ async fn main() {
 
     watcher.abort();
     node.shutdown().await;
+    Ok(())
 }
 
 /// Diff two snapshots and print human/script-readable lines for what changed.
@@ -246,6 +260,39 @@ fn report_changes(node: &Node, last: &NodeState, state: &NodeState, yes: bool) {
                 transfer.file_size,
                 transfer.bytes_transferred
             );
+        }
+    }
+
+    // Media streams: new streams and status/detail transitions.
+    for stream in &state.streams {
+        let previous = last.streams.iter().find(|s| s.id == stream.id);
+        if previous.is_none() || previous.map(|s| s.status) != Some(stream.status) {
+            let kind = match stream.kind {
+                StreamKind::Audio => "audio",
+                StreamKind::Video => "video",
+            };
+            let direction = match stream.direction {
+                StreamDirection::Send => "send",
+                StreamDirection::Receive => "receive",
+            };
+            let status = match stream.status {
+                StreamStatus::Pending => "pending",
+                StreamStatus::Active => "active",
+                StreamStatus::Ended => "ended",
+                StreamStatus::Failed => "failed",
+            };
+            println!(
+                "STREAM id={} kind={} direction={} status={} peer=\"{}\"",
+                stream.id, kind, direction, status, stream.peer_name
+            );
+            if let Some(error) = &stream.error {
+                println!("STREAM error id={} error=\"{}\"", stream.id, error);
+            }
+        }
+    }
+    for old in &last.streams {
+        if !state.streams.iter().any(|s| s.id == old.id) {
+            println!("STREAM removed id={}", old.id);
         }
     }
 

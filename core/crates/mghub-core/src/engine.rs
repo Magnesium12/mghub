@@ -29,6 +29,7 @@ mod clipboard;
 mod file_transfer;
 mod notifications;
 mod status;
+mod streaming;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -49,38 +50,43 @@ use self::clipboard::ClipboardState;
 use self::file_transfer::{TransferOutcome, TransferStore};
 use self::notifications::NotificationState;
 use self::status::StatusState;
+use self::streaming::{StreamOutcome, StreamStore};
+use crate::config::engine as engine_cfg;
+use crate::config::stream as stream_cfg;
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::error::{Error, Result};
 use crate::identity::DeviceIdentity;
 use crate::pairing::{derive_sas, new_nonce, PairingPayload};
 use crate::protocol::{
-    read_message, write_message, Hello, Message, PairChallenge, PairRequest, PROTOCOL_VERSION,
+    read_message, write_message, Hello, Message, PairChallenge, PairRequest, StreamKind,
+    PROTOCOL_VERSION,
 };
 use crate::settings::SettingsStore;
-use crate::state::{DeviceStatus, DeviceView, NodeState, PairingUi};
+use crate::state::{DeviceStatus, DeviceView, NodeState, PairingUi, StreamStatus};
+use crate::streaming::{MediaDispatch, MediaFrame, MediaListener, MediaSinks};
 use crate::transport::{self, SecureConnection};
 use crate::trust::{TrustStore, TrustedDevice, PERM_ALL};
 use crate::util::now_unix;
 
 /// How long a host waits for a joiner after showing its code.
-const PAIRING_WINDOW: Duration = Duration::from_secs(60);
+const PAIRING_WINDOW: Duration = engine_cfg::PAIRING_WINDOW;
 /// How long a joiner waits for the pairing exchange to finish.
-const JOIN_WINDOW: Duration = Duration::from_secs(90);
+const JOIN_WINDOW: Duration = engine_cfg::JOIN_WINDOW;
 /// TLS handshake timeout for inbound and outbound connections.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const HANDSHAKE_TIMEOUT: Duration = engine_cfg::HANDSHAKE_TIMEOUT;
 /// Unknown inbound connections must send `Hello` + `PairRequest` within this.
-const INBOUND_UNKNOWN_TTL: Duration = Duration::from_secs(15);
+const INBOUND_UNKNOWN_TTL: Duration = engine_cfg::INBOUND_UNKNOWN_TTL;
 /// Control connections receive a ping every this many 1-second ticks.
-const PING_INTERVAL_TICKS: u32 = 10;
+const PING_INTERVAL_TICKS: u32 = engine_cfg::PING_INTERVAL_TICKS;
 /// A trusted peer with no traffic for this long is considered gone.
-const PEER_TIMEOUT: Duration = Duration::from_secs(30);
+const PEER_TIMEOUT: Duration = engine_cfg::PEER_TIMEOUT;
 /// Minimum spacing between automatic redial attempts to an offline peer.
-const REDIAL_INTERVAL: Duration = Duration::from_secs(3);
+const REDIAL_INTERVAL: Duration = engine_cfg::REDIAL_INTERVAL;
 /// User-facing notices disappear after this long.
-const NOTICE_TTL: Duration = Duration::from_secs(8);
-/// Unknown inbound connections tolerated per IP per minute.
-const RATE_LIMIT_MAX: usize = 10;
-const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const NOTICE_TTL: Duration = engine_cfg::NOTICE_TTL;
+/// Unknown inbound connections tolerated per IP per window.
+const RATE_LIMIT_MAX: usize = engine_cfg::RATE_LIMIT_MAX;
+const RATE_LIMIT_WINDOW: Duration = engine_cfg::RATE_LIMIT_WINDOW;
 
 /// Connection ids are unique for the lifetime of the process.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -166,6 +172,16 @@ enum EngineEvent {
         transfer_id: String,
         outcome: TransferOutcome,
     },
+    /// Inbound dedicated media connection whose first frame was `StreamOpen`.
+    StreamData {
+        stream_id: String,
+        conn: SecureConnection,
+    },
+    /// A media stream task ended or failed.
+    StreamFinished {
+        stream_id: String,
+        outcome: StreamOutcome,
+    },
 }
 
 /// Commands sent by [`Node`] methods to the supervisor.
@@ -201,6 +217,18 @@ enum Command {
     },
     CancelTransfer {
         transfer_id: String,
+    },
+    StartStream {
+        device_id: String,
+        kind: StreamKind,
+        channels: Option<u8>,
+        sample_rate: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+        reply: oneshot::Sender<Result<String>>,
+    },
+    StopStream {
+        stream_id: String,
     },
     SendClipboard {
         text: String,
@@ -314,6 +342,8 @@ struct TrustedConn {
     addr: SocketAddr,
     /// Peer's listening port from its `Hello`, used to dial dedicated streams.
     listen_port: u16,
+    /// Optional features advertised by the peer in its `Hello`.
+    capabilities: u32,
     name: String,
     /// Latest battery/network status reported by the peer while connected.
     status: Option<DeviceStatus>,
@@ -340,6 +370,8 @@ struct HostSession {
 pub struct Node {
     cmd_tx: mpsc::UnboundedSender<Command>,
     state_rx: watch::Receiver<NodeState>,
+    media_dispatch: Arc<MediaDispatch>,
+    media_sinks: Arc<MediaSinks>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -391,6 +423,7 @@ impl Node {
             lock_request: None,
             find_request: None,
             open_url: None,
+            streams: Vec::new(),
             self_status: None,
             blocked_notification_apps: settings.blocked_notification_apps().to_vec(),
             lock_requires_confirmation: settings.lock_requires_confirmation(),
@@ -430,6 +463,8 @@ impl Node {
             None
         };
 
+        let media_dispatch = Arc::new(MediaDispatch::default());
+        let media_sinks = Arc::new(MediaSinks::new());
         let supervisor = Supervisor {
             identity,
             trust,
@@ -443,6 +478,9 @@ impl Node {
             trusted: HashMap::new(),
             discovered: HashMap::new(),
             transfers: TransferStore::new(),
+            streams: StreamStore::new(),
+            media_dispatch: media_dispatch.clone(),
+            media_sinks: media_sinks.clone(),
             clipboard: ClipboardState::new(),
             notifications: NotificationState::new(),
             status: StatusState::new(),
@@ -461,6 +499,8 @@ impl Node {
         Ok(Self {
             cmd_tx,
             state_rx,
+            media_dispatch,
+            media_sinks,
             supervisor: Mutex::new(Some(handle)),
         })
     }
@@ -699,6 +739,47 @@ impl Node {
         rx.await.map_err(|_| stopped())?
     }
 
+    /// Request a one-way media stream to a paired online device. Returns the
+    /// new stream id immediately; the peer's acceptance arrives as a state update.
+    pub async fn start_stream(
+        &self,
+        device_id: &str,
+        kind: StreamKind,
+        channels: Option<u8>,
+        sample_rate: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::StartStream {
+            device_id: device_id.to_string(),
+            kind,
+            channels,
+            sample_rate,
+            width,
+            height,
+            reply,
+        })?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Stop an active or pending stream and notify the peer.
+    pub fn stop_stream(&self, stream_id: &str) {
+        let _ = self.cmd_tx.send(Command::StopStream {
+            stream_id: stream_id.to_string(),
+        });
+    }
+
+    /// Queue one captured media frame for an active outgoing stream.
+    pub fn send_media_frame(&self, stream_id: &str, frame: MediaFrame) -> Result<()> {
+        self.media_sinks.send(stream_id, frame)
+    }
+
+    /// Install the platform adapter that plays decoded audio / renders video.
+    pub fn set_media_listener(&self, listener: Arc<dyn MediaListener>) {
+        self.media_dispatch.set_listener(listener);
+    }
+
     /// Stop the node: closes all connections and shuts discovery down.
     /// Idempotent; further calls after the first do nothing.
     pub async fn shutdown(&self) {
@@ -809,7 +890,7 @@ async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, ev_tx: mpsc::
             Err(e) => {
                 // Typically EMFILE/ENFILE; back off briefly instead of spinning.
                 tracing::warn!("accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(engine_cfg::ACCEPT_ERROR_BACKOFF).await;
                 continue;
             }
         };
@@ -834,6 +915,12 @@ async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, ev_tx: mpsc::
                         Ok(Ok(Message::TransferOpen(open))) => {
                             let _ = ev_tx.send(EngineEvent::TransferData {
                                 transfer_id: open.transfer_id,
+                                conn,
+                            });
+                        }
+                        Ok(Ok(Message::StreamOpen(open))) => {
+                            let _ = ev_tx.send(EngineEvent::StreamData {
+                                stream_id: open.stream_id,
                                 conn,
                             });
                         }
@@ -927,6 +1014,10 @@ struct Supervisor {
     rate_limit: HashMap<IpAddr, Vec<Instant>>,
     discovery: Option<Discovery>,
     tick_count: u32,
+    /// Media streaming state.
+    streams: StreamStore,
+    media_dispatch: Arc<MediaDispatch>,
+    media_sinks: Arc<MediaSinks>,
 }
 
 impl Supervisor {
@@ -935,7 +1026,7 @@ impl Supervisor {
         mut cmd_rx: mpsc::UnboundedReceiver<Command>,
         mut ev_rx: mpsc::UnboundedReceiver<EngineEvent>,
     ) {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(engine_cfg::TICK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
@@ -961,6 +1052,7 @@ impl Supervisor {
         self.pending.clear();
         self.trusted.clear();
         self.transfers.cancel_all();
+        self.cancel_streams();
         self.discovery.take();
     }
 
@@ -1016,6 +1108,7 @@ impl Supervisor {
             devices,
             nearby,
             transfers: self.transfers.views(),
+            streams: self.streams.views(),
             clipboard: self.clipboard.view(),
             notification: self.notifications.view(),
             lock_prompt: self.actions.lock_prompt(),
@@ -1168,9 +1261,15 @@ impl Supervisor {
                     self.warn(format!("Could not update trust store: {e}"));
                     return;
                 }
-                // Cancel local transfers and tell the peer before dropping its
-                // control connection.
+                // Cancel local transfers/streams and tell the peer before
+                // dropping its control connection.
                 self.cancel_transfers_for_peer(&device_id, "Device forgotten", true);
+                self.stop_streams_for_peer(
+                    &device_id,
+                    StreamStatus::Ended,
+                    Some("Device forgotten"),
+                    true,
+                );
                 // Dropping the sender closes the control connection.
                 self.trusted.remove(&device_id);
                 self.publish();
@@ -1267,6 +1366,28 @@ impl Supervisor {
                 self.notice = None;
                 self.publish();
             }
+            Command::StartStream {
+                device_id,
+                kind,
+                channels,
+                sample_rate,
+                width,
+                height,
+                reply,
+            } => {
+                let result = self.start_stream(
+                    &device_id,
+                    kind,
+                    channels,
+                    sample_rate,
+                    width,
+                    height,
+                );
+                let _ = reply.send(result);
+            }
+            Command::StopStream { stream_id } => {
+                self.stop_stream_with_reason(&stream_id, true);
+            }
             Command::Shutdown { .. } => {}
         }
     }
@@ -1357,7 +1478,7 @@ impl Supervisor {
     async fn start_pair_manual(&mut self, addr_text: &str) -> Result<()> {
         // Accept "host:port" and "[v6]:port". lookup_host rejects a missing port.
         let addr = timeout(
-            Duration::from_secs(3),
+            engine_cfg::RESOLVE_TIMEOUT,
             tokio::net::lookup_host(addr_text.trim()),
         )
         .await
@@ -1387,6 +1508,13 @@ impl Supervisor {
     fn confirm_pairing(&mut self, accept: bool) {
         // Host side: decide on the incoming request.
         if let Some(conn_id) = self.active_host_conn {
+            if !self
+                .pending
+                .get(&conn_id)
+                .is_some_and(|c| matches!(c.kind, PendingKind::HostPairing { .. }))
+            {
+                return;
+            }
             let Some(mut conn) = self.pending.remove(&conn_id) else {
                 return;
             };
@@ -1399,6 +1527,7 @@ impl Supervisor {
                 ..
             } = conn.kind.clone()
             else {
+                self.pending.insert(conn_id, conn);
                 return;
             };
 
@@ -1433,6 +1562,16 @@ impl Supervisor {
 
         // Joiner side: confirm the SAS comparison.
         if let Some(conn_id) = self.active_join_conn {
+            // Keep the pending connection (and active_join_conn) intact until
+            // the challenge has produced a code the user can actually confirm.
+            if !self.pending.get(&conn_id).is_some_and(|c| {
+                matches!(
+                    &c.kind,
+                    PendingKind::JoinPairing { code: Some(_), .. }
+                )
+            }) {
+                return;
+            }
             let Some(mut conn) = self.pending.remove(&conn_id) else {
                 return;
             };
@@ -1449,9 +1588,13 @@ impl Supervisor {
                 ..
             } = conn.kind.clone()
             else {
+                self.pending.insert(conn_id, conn);
                 return;
             };
-            let Some(code) = code else { return };
+            let Some(code) = code else {
+                self.pending.insert(conn_id, conn);
+                return;
+            };
 
             if !accept {
                 self.active_join_conn = None;
@@ -1515,6 +1658,13 @@ impl Supervisor {
                 transfer_id,
                 outcome,
             } => self.on_transfer_finished(transfer_id, outcome),
+            EngineEvent::StreamData { stream_id, conn } => {
+                self.on_stream_data(stream_id, conn)
+            }
+            EngineEvent::StreamFinished {
+                stream_id,
+                outcome,
+            } => self.on_stream_finished(stream_id, outcome),
         }
     }
 
@@ -1529,16 +1679,21 @@ impl Supervisor {
     ) {
         let trusted_record = self.trust.get_by_pin(&pin).cloned();
 
-        // Throttle connections from unknown keys per IP.
-        if trusted_record.is_none() {
-            let now = Instant::now();
-            let attempts = self.rate_limit.entry(addr.ip()).or_default();
-            attempts.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
-            if attempts.len() >= RATE_LIMIT_MAX {
-                tracing::debug!("rate limit exceeded for {}", addr.ip());
-                return; // dropping `tx` closes the connection
+        if !inbound {
+            if let Some(DialPurpose::Trusted { device_id }) = &purpose {
+                // Outbound control connections must present the pinned key of
+                // the trusted device; the TLS verifier alone accepts any key.
+                let pin_matches = self
+                    .trust
+                    .get_by_id(device_id)
+                    .is_some_and(|record| record.pin == pin);
+                if !pin_matches {
+                    tracing::warn!(
+                        "refusing control connection to {device_id}: peer key mismatch"
+                    );
+                    return;
+                }
             }
-            attempts.push(now);
         }
 
         let kind = if inbound {
@@ -1551,6 +1706,17 @@ impl Supervisor {
                     if self.host_session.is_none() {
                         return;
                     }
+                    // Throttle unknown inbound keys per IP. Only inbound
+                    // connections count; our own pairing dials must not consume
+                    // the target's budget.
+                    let now = Instant::now();
+                    let attempts = self.rate_limit.entry(addr.ip()).or_default();
+                    attempts.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
+                    if attempts.len() >= RATE_LIMIT_MAX {
+                        tracing::debug!("rate limit exceeded for {}", addr.ip());
+                        return; // dropping `tx` closes the connection
+                    }
+                    attempts.push(now);
                     PendingKind::InboundUnknown
                 }
             }
@@ -1588,7 +1754,7 @@ impl Supervisor {
             name: self.identity.name.clone(),
             proto: PROTOCOL_VERSION,
             listen_port: self.listen_port,
-            capabilities: 0,
+            capabilities: stream_cfg::CAPABILITIES,
         });
         let _ = tx.send(hello);
 
@@ -1670,6 +1836,9 @@ impl Supervisor {
             Message::TransferCancel(cancel) => {
                 self.cancel_transfer_with_reason(&cancel.transfer_id, "Cancelled by peer", false);
             }
+            Message::StreamRequest(request) => self.on_stream_request(&peer_id, request),
+            Message::StreamResponse(response) => self.on_stream_response(&peer_id, response),
+            Message::StreamStop(stop) => self.on_stream_stop(&peer_id, stop),
             // Data-stream-only or pairing messages never belong on an
             // established trusted control connection.
             other => tracing::debug!("control message from {peer_id} ignored: {other:?}"),
@@ -1696,8 +1865,19 @@ impl Supervisor {
                 let peer_id = hello.device_id.clone();
                 let peer_name = hello.name.clone();
                 let listen_port = hello.listen_port;
+                let capabilities = hello.capabilities;
                 let (id, pin, addr, inbound) = (conn.id, conn.pin.clone(), conn.addr, conn.inbound);
-                self.promote(id, &pin, addr, listen_port, conn.tx, inbound, &peer_id, &peer_name);
+                self.promote(
+                    id,
+                    &pin,
+                    addr,
+                    listen_port,
+                    capabilities,
+                    conn.tx,
+                    inbound,
+                    &peer_id,
+                    &peer_name,
+                );
                 return None;
             }
             return Some(conn);
@@ -1909,6 +2089,12 @@ impl Supervisor {
         {
             self.trusted.remove(&peer_id);
             self.fail_pending_for_peer(&peer_id, "Device disconnected");
+            self.stop_streams_for_peer(
+                &peer_id,
+                StreamStatus::Failed,
+                Some("Device disconnected"),
+                false,
+            );
             dirty = true;
         }
 
@@ -1981,6 +2167,9 @@ impl Supervisor {
     fn finish_pairing(&mut self, conn: PendingConn, peer_id: String, peer_name: String) {
         let record = TrustedDevice::new(peer_id.clone(), peer_name.clone(), conn.pin.clone());
         if let Err(e) = self.trust.insert(record) {
+            self.host_session = None;
+            self.active_host_conn = None;
+            self.active_join_conn = None;
             self.warn(format!("Could not save paired device: {e}"));
             return;
         }
@@ -1989,8 +2178,19 @@ impl Supervisor {
         self.active_join_conn = None;
         self.notice = None;
         let listen_port = conn.hello.as_ref().map(|h| h.listen_port).unwrap_or(0);
+        let capabilities = conn.hello.as_ref().map(|h| h.capabilities).unwrap_or(0);
         let (id, pin, addr, inbound) = (conn.id, conn.pin.clone(), conn.addr, conn.inbound);
-        self.promote(id, &pin, addr, listen_port, conn.tx, inbound, &peer_id, &peer_name);
+        self.promote(
+            id,
+            &pin,
+            addr,
+            listen_port,
+            capabilities,
+            conn.tx,
+            inbound,
+            &peer_id,
+            &peer_name,
+        );
         self.publish();
     }
 
@@ -2002,14 +2202,25 @@ impl Supervisor {
     fn promote(
         &mut self,
         conn_id: u64,
-        _pin: &str,
+        pin: &str,
         addr: SocketAddr,
         listen_port: u16,
+        capabilities: u32,
         tx: mpsc::UnboundedSender<Message>,
         inbound: bool,
         peer_id: &str,
         peer_name: &str,
     ) {
+        // Never promote a connection to a trusted peer unless its certificate
+        // key matches the pinned key in the trust store.
+        let pin_matches = self
+            .trust
+            .get_by_id(peer_id)
+            .is_some_and(|record| record.pin == pin);
+        if !pin_matches {
+            tracing::warn!("refusing to promote {peer_id}: peer key mismatch");
+            return;
+        }
         if let Some(existing) = self.trusted.get(peer_id) {
             if existing.conn_id == conn_id {
                 return;
@@ -2030,6 +2241,7 @@ impl Supervisor {
                 tx,
                 addr,
                 listen_port,
+                capabilities,
                 name: peer_name.to_string(),
                 status: None,
                 last_seen: Instant::now(),
@@ -2110,6 +2322,13 @@ impl Supervisor {
             .collect();
         for peer_id in stale {
             self.trusted.remove(&peer_id);
+            self.fail_pending_for_peer(&peer_id, "Device disconnected");
+            self.stop_streams_for_peer(
+                &peer_id,
+                StreamStatus::Failed,
+                Some("Device disconnected"),
+                false,
+            );
             dirty = true;
         }
 
@@ -2136,6 +2355,14 @@ impl Supervisor {
 
         // Prune finished transfers after their UI display TTL.
         if self.transfers.prune(now) {
+            dirty = true;
+        }
+
+        // Fail stream requests that never got an answer and prune old rows.
+        if self.expire_pending_streams(now) {
+            dirty = true;
+        }
+        if self.prune_streams(now) {
             dirty = true;
         }
 

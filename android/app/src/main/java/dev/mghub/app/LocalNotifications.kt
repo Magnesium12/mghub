@@ -120,6 +120,10 @@ object LocalNotifications {
 
     private fun previewText(text: String): String {
         val collapsed = text.replace(Regex("\\s+"), " ").trim()
-        return if (collapsed.length > 140) collapsed.take(139) + "…" else collapsed
+        return if (collapsed.length > UiConfig.CLIPBOARD_PREVIEW_LENGTH) {
+            collapsed.take(UiConfig.CLIPBOARD_PREVIEW_LENGTH - 1) + "…"
+        } else {
+            collapsed
+        }
     }
 }

@@ -64,6 +64,10 @@ import androidx.compose.ui.unit.sp
 import uniffi.mghub_ffi.DeviceInfo
 import uniffi.mghub_ffi.HubState
 import uniffi.mghub_ffi.PairingState
+import uniffi.mghub_ffi.StreamDirection
+import uniffi.mghub_ffi.StreamInfo
+import uniffi.mghub_ffi.StreamKind
+import uniffi.mghub_ffi.StreamStatus
 import uniffi.mghub_ffi.qrMatrix
 
 // ---------------------------------------------------------------------------
@@ -87,6 +91,8 @@ fun DevicesScreen(
     onForget: (String) -> Unit,
     onRespondTransfer: (String, Boolean) -> Unit,
     onCancelTransfer: (String) -> Unit,
+    onCastAudio: (String) -> Unit,
+    onStopStream: (String) -> Unit,
 ) {
     var lockTarget by remember { mutableStateOf<DeviceInfo?>(null) }
     var lockPin by remember { mutableStateOf("") }
@@ -116,14 +122,14 @@ fun DevicesScreen(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator()
-                        Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(UiConfig.CONTENT_PADDING))
                         Text("Starting hub…", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 return@Column
             }
 
-            LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = UiConfig.LIST_BOTTOM_PADDING)) {
                 item { SectionHeader("Paired devices") }
                 if (state.devices.isEmpty()) {
                     item { EmptyHint("No paired devices yet. Tap “Pair device” to connect one on your network.") }
@@ -145,8 +151,23 @@ fun DevicesScreen(
                             urlText = ""
                             urlTarget = device
                         },
+                        onCastAudio = { onCastAudio(device.id) },
                     )
                     HorizontalDivider()
+                }
+
+                if (state.streams.isNotEmpty()) {
+                    item { SectionHeader("Media streams") }
+                    items(
+                        state.streams.asReversed(),
+                        key = { "stream-${it.id}" },
+                    ) { stream ->
+                        StreamRow(
+                            stream = stream,
+                            onStop = { onStopStream(stream.id) },
+                        )
+                        HorizontalDivider()
+                    }
                 }
 
                 if (state.transfers.isNotEmpty()) {
@@ -178,6 +199,7 @@ fun DevicesScreen(
                         onLock = null,
                         onFind = null,
                         onOpenUrl = null,
+                        onCastAudio = null,
                     )
                     HorizontalDivider()
                 }
@@ -188,7 +210,12 @@ fun DevicesScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = UiConfig.SCREEN_PADDING,
+                                vertical = UiConfig.STREAM_FOOTER_VERTICAL_PADDING,
+                            ),
                     )
                 }
             }
@@ -203,7 +230,7 @@ fun DevicesScreen(
             },
             title = { Text("Lock ${target.name}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(UiConfig.FIELD_SPACING)) {
                     Text("Enter the device PIN if one is set on the target device.")
                     OutlinedTextField(
                         value = lockPin,
@@ -240,7 +267,7 @@ fun DevicesScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING),
                 ) {
                     Text(
                         text = "Remote lock policy for this device",
@@ -272,7 +299,7 @@ fun DevicesScreen(
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(UiConfig.FIELD_SPACING),
                     ) {
                         OutlinedTextField(
                             value = settingsPin,
@@ -327,7 +354,7 @@ fun DevicesScreen(
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(UiConfig.FIELD_SPACING),
                     ) {
                         OutlinedTextField(
                             value = settingsApp,
@@ -350,7 +377,7 @@ fun DevicesScreen(
 
                     HorizontalDivider()
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(UiConfig.FIELD_SPACING)) {
                         OutlinedButton(
                             onClick = {
                                 runCatching {
@@ -419,6 +446,7 @@ private fun DeviceRow(
     onLock: (() -> Unit)?,
     onFind: (() -> Unit)?,
     onOpenUrl: (() -> Unit)?,
+    onCastAudio: (() -> Unit)?,
 ) {
     val status = buildString {
         append(
@@ -452,11 +480,11 @@ private fun DeviceRow(
             leadingContent = {
                 Box(
                     modifier = Modifier
-                        .size(10.dp)
+                        .size(UiConfig.ONLINE_DOT_SIZE)
                         .clip(CircleShape)
                         .background(
                             when {
-                                device.online -> Color(0xFF2E9D4F)
+                                device.online -> UiConfig.ONLINE_DOT_COLOR
                                 paired -> MaterialTheme.colorScheme.outline
                                 else -> MaterialTheme.colorScheme.tertiary
                             },
@@ -475,35 +503,94 @@ private fun DeviceRow(
                 }
             },
         )
-        if (paired && onSetPermission != null && onLock != null && onFind != null && onOpenUrl != null) {
+        if (
+            paired && onSetPermission != null && onLock != null && onFind != null &&
+            onOpenUrl != null && onCastAudio != null
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = UiConfig.CONTENT_PADDING),
+                horizontalArrangement = Arrangement.spacedBy(UiConfig.SMALL_SPACING),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(onClick = onLock) { Text("Lock") }
                 TextButton(onClick = onFind) { Text("Ring") }
                 TextButton(onClick = onOpenUrl) { Text("Open URL") }
+                TextButton(onClick = onCastAudio) { Text("Cast audio") }
             }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(
+                        start = UiConfig.CONTENT_PADDING,
+                        end = UiConfig.CONTENT_PADDING,
+                        bottom = UiConfig.PERMISSION_ROW_BOTTOM_PADDING,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 PermissionSwitch("Clipboard", PERM_CLIPBOARD, device.permissions, onSetPermission)
                 PermissionSwitch("Notifications", PERM_NOTIFY, device.permissions, onSetPermission)
                 PermissionSwitch("Lock", PERM_LOCK, device.permissions, onSetPermission)
+                PermissionSwitch("Audio", PERM_AUDIO, device.permissions, onSetPermission)
+                PermissionSwitch("Screen", PERM_SCREEN, device.permissions, onSetPermission)
                 PermissionSwitch("Find", PERM_FIND, device.permissions, onSetPermission)
                 PermissionSwitch("Links", PERM_URL, device.permissions, onSetPermission)
                 PermissionSwitch("Status", PERM_STATUS, device.permissions, onSetPermission)
             }
         }
     }
+}
+
+@Composable
+private fun StreamRow(
+    stream: StreamInfo,
+    onStop: () -> Unit,
+) {
+    val kindLabel = when (stream.kind) {
+        StreamKind.AUDIO -> "Audio cast"
+        StreamKind.VIDEO -> "Screen cast"
+    }
+    val directionLabel = when (stream.direction) {
+        StreamDirection.SEND -> "to"
+        StreamDirection.RECEIVE -> "from"
+    }
+    val statusLabel = when (stream.status) {
+        StreamStatus.PENDING -> "Pending"
+        StreamStatus.ACTIVE -> "Active"
+        StreamStatus.ENDED -> "Ended"
+        StreamStatus.FAILED -> "Failed"
+    }
+    val details = buildList {
+        add("$directionLabel ${stream.peerName}")
+        add(statusLabel)
+        when (stream.kind) {
+            StreamKind.AUDIO -> {
+                stream.sampleRate?.let { add("${it.toInt() / 1000} kHz") }
+                stream.channels?.let { add(if (it.toInt() == 1) "mono" else "${it.toInt()} ch") }
+            }
+            StreamKind.VIDEO -> {
+                val width = stream.width
+                val height = stream.height
+                if (width != null && height != null) {
+                    add("${width.toInt()}×${height.toInt()}")
+                }
+            }
+        }
+        stream.error?.let { add(it.take(UiConfig.TV_STREAM_DETAIL_MAX)) }
+    }
+    ListItem(
+        headlineContent = { Text(kindLabel) },
+        supportingContent = { Text(details.joinToString(" · ")) },
+        trailingContent = {
+            if (stream.status == StreamStatus.PENDING || stream.status == StreamStatus.ACTIVE) {
+                TextButton(onClick = onStop) { Text("Stop") }
+            }
+        },
+    )
 }
 
 @Composable
@@ -515,7 +602,7 @@ private fun PermissionSwitch(
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(UiConfig.SMALL_SPACING),
     ) {
         Text(
             text = label,
@@ -584,20 +671,20 @@ private fun PairChooser(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(24.dp),
+            .padding(UiConfig.SCREEN_PADDING),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text("Pair a device", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(UiConfig.DIALOG_TITLE_SPACING))
         Button(
             onClick = onShowCode,
-            modifier = Modifier.fillMaxWidth().height(52.dp),
+            modifier = Modifier.fillMaxWidth().height(UiConfig.PRIMARY_BUTTON_HEIGHT),
         ) {
             Text("Show pairing code")
         }
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(UiConfig.PAIR_CHOOSER_SPACING))
         Text("or join another device", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(UiConfig.BUTTON_SPACING))
         OutlinedTextField(
             value = text,
             onValueChange = { text = it },
@@ -606,26 +693,26 @@ private fun PairChooser(
             label = { Text("Pairing link or host:port") },
             placeholder = { Text("mghub://pair?… or 192.168.1.20:41234") },
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(UiConfig.BUTTON_SPACING))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING),
         ) {
             OutlinedButton(
                 onClick = onScan,
-                modifier = Modifier.weight(1f).height(48.dp),
+                modifier = Modifier.weight(1f).height(UiConfig.BUTTON_HEIGHT),
             ) {
                 Text("Scan QR code")
             }
             Button(
                 onClick = { onJoinText(text.trim()) },
                 enabled = text.isNotBlank(),
-                modifier = Modifier.weight(1f).height(48.dp),
+                modifier = Modifier.weight(1f).height(UiConfig.BUTTON_HEIGHT),
             ) {
                 Text("Join")
             }
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(UiConfig.HELP_TEXT_TOP_SPACING))
         Text(
             text = "Show the QR code on one device and scan it with the other, or enter the " +
                 "address shown while the other device is offering pairing. Both devices always " +
@@ -650,36 +737,38 @@ private fun OfferContent(offer: PairingState.Offer, onCancel: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 16.dp),
+            .padding(horizontal = UiConfig.SCREEN_PADDING, vertical = UiConfig.CONTENT_PADDING),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text("Pairing code", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(UiConfig.OFFER_TITLE_SPACING))
         Surface(
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(UiConfig.QR_CORNER_RADIUS),
             color = Color.White,
-            shadowElevation = 2.dp,
+            shadowElevation = UiConfig.QR_ELEVATION,
         ) {
             QrCodeView(
                 payload = payload,
-                modifier = Modifier.size(260.dp).padding(14.dp),
+                modifier = Modifier
+                    .size(UiConfig.QR_SIZE)
+                    .padding(UiConfig.QR_INNER_PADDING),
             )
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(UiConfig.OFFER_DETAIL_SPACING))
         Text(
             text = "Expires in ${offer.expiresIn.toInt()} s",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (host != null && port != null) {
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(UiConfig.SMALL_SPACING))
             Text(
                 text = "Manual join address: $host:$port",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
             )
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(UiConfig.BUTTON_SPACING))
         SelectionContainer {
             Text(
                 text = payload,
@@ -689,8 +778,8 @@ private fun OfferContent(offer: PairingState.Offer, onCancel: () -> Unit) {
                 textAlign = TextAlign.Center,
             )
         }
-        Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Spacer(Modifier.height(UiConfig.CONTENT_PADDING))
+        Row(horizontalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING)) {
             OutlinedButton(onClick = {
                 clipboard.setText(AnnotatedString(payload))
                 Toast.makeText(context, "Pairing link copied", Toast.LENGTH_SHORT).show()
@@ -701,7 +790,7 @@ private fun OfferContent(offer: PairingState.Offer, onCancel: () -> Unit) {
                 Text("Cancel")
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(UiConfig.BUTTON_SPACING))
         Text(
             text = "Scan this code with the other device. Accept the request there and here " +
                 "after checking the matching 6-digit code.",
@@ -715,7 +804,7 @@ private fun OfferContent(offer: PairingState.Offer, onCancel: () -> Unit) {
 @Composable
 private fun IncomingContent(incoming: PairingState.Incoming, onConfirm: (Boolean) -> Unit) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
+        modifier = Modifier.fillMaxSize().padding(UiConfig.SCREEN_PADDING),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -724,17 +813,17 @@ private fun IncomingContent(incoming: PairingState.Incoming, onConfirm: (Boolean
             style = MaterialTheme.typography.headlineSmall,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(UiConfig.OFFER_DETAIL_SPACING))
         Text(
             text = "Make sure the other device shows the same code before accepting.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(UiConfig.SCREEN_PADDING))
         PairingCode(incoming.code)
-        Spacer(Modifier.height(28.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Spacer(Modifier.height(UiConfig.PAIR_ACTION_SPACING))
+        Row(horizontalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING)) {
             OutlinedButton(onClick = { onConfirm(false) }) { Text("Reject") }
             Button(onClick = { onConfirm(true) }) { Text("Accept") }
         }
@@ -744,7 +833,7 @@ private fun IncomingContent(incoming: PairingState.Incoming, onConfirm: (Boolean
 @Composable
 private fun JoiningContent(joining: PairingState.Joining, onConfirm: (Boolean) -> Unit) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
+        modifier = Modifier.fillMaxSize().padding(UiConfig.SCREEN_PADDING),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -753,27 +842,30 @@ private fun JoiningContent(joining: PairingState.Joining, onConfirm: (Boolean) -
             style = MaterialTheme.typography.headlineSmall,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(UiConfig.OFFER_DETAIL_SPACING))
         Text(
             text = "Check that the other device shows this code.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(UiConfig.SCREEN_PADDING))
         PairingCode(joining.code)
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(UiConfig.PAIR_ACTION_SPACING))
         if (joining.canConfirm) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING)) {
                 OutlinedButton(onClick = { onConfirm(false) }) { Text("Cancel") }
                 Button(onClick = { onConfirm(true) }) { Text("Confirm code") }
             }
         } else {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(UiConfig.BUTTON_SPACING),
             ) {
-                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                CircularProgressIndicator(
+                    modifier = Modifier.size(UiConfig.SPINNER_SIZE),
+                    strokeWidth = UiConfig.SPINNER_STROKE,
+                )
                 Text("Waiting for the other device to accept…")
             }
         }
@@ -786,10 +878,10 @@ private fun PairingCode(code: String) {
     val pretty = if (code.length == 6) "${code.substring(0, 3)} ${code.substring(3)}" else code
     Text(
         text = pretty,
-        fontSize = 42.sp,
+        fontSize = UiConfig.PAIR_CODE_FONT_SIZE,
         fontWeight = FontWeight.ExtraBold,
         fontFamily = FontFamily.Monospace,
-        letterSpacing = 4.sp,
+        letterSpacing = UiConfig.PAIR_CODE_LETTER_SPACING,
         textAlign = TextAlign.Center,
     )
 }
@@ -805,7 +897,7 @@ fun QrCodeView(payload: String, modifier: Modifier = Modifier) {
         drawRect(Color.White, size = size)
         if (qr == null) return@Canvas
         val count = qr.size.toInt()
-        val quiet = 4
+        val quiet = UiConfig.QR_QUIET_ZONE
         val total = count + quiet * 2
         val side = size.minDimension
         val cell = side / total

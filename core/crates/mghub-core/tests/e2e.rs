@@ -1,9 +1,16 @@
 //! End-to-end tests over real TLS connections on loopback (mDNS disabled).
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mghub_core::state::{DeviceStatus, PairingUi, TransferDirection, TransferStatus};
-use mghub_core::trust::{PERM_CLIPBOARD, PERM_LOCK, PERM_NOTIFY};
+use mghub_core::state::{
+    DeviceStatus, PairingUi, StreamDirection, StreamKind, StreamStatus, TransferDirection,
+    TransferStatus,
+};
+use mghub_core::streaming::{
+    AudioCodecParams, MediaFrame, MediaListener, OPUS_SAMPLE_RATE, OPUS_SAMPLES_PER_FRAME,
+};
+use mghub_core::trust::{PERM_AUDIO, PERM_CLIPBOARD, PERM_LOCK, PERM_NOTIFY};
 use mghub_core::{Node, NodeConfig, NodeState};
 use tokio::sync::watch;
 
@@ -646,6 +653,452 @@ async fn handles_status_lock_find_and_open_url_actions() {
             .is_some_and(|l| l.revision == 3)
     })
     .await;
+
+    shutdown_pair(pair).await;
+}
+
+
+#[derive(Default)]
+struct RecordingListener {
+    audio: Mutex<Vec<(String, Vec<u8>, u32, u8)>>,
+    video: Mutex<Vec<(String, Vec<u8>, u32, u32)>>,
+}
+
+impl MediaListener for RecordingListener {
+    fn on_audio_frame(&self, stream_id: &str, pcm: Vec<u8>, sample_rate: u32, channels: u8) {
+        self.audio.lock().unwrap().push((
+            stream_id.to_string(),
+            pcm,
+            sample_rate,
+            channels,
+        ));
+    }
+
+    fn on_video_frame(&self, stream_id: &str, jpeg: Vec<u8>, width: u32, height: u32) {
+        self.video.lock().unwrap().push((
+            stream_id.to_string(),
+            jpeg,
+            width,
+            height,
+        ));
+    }
+}
+
+fn test_tone_pcm(channels: u8) -> Vec<u8> {
+    let frames = OPUS_SAMPLES_PER_FRAME;
+    let mut samples = Vec::with_capacity(frames * channels as usize);
+    for i in 0..frames {
+        let sample =
+            (((i as f32 * 440.0 * 2.0 * std::f32::consts::PI) / OPUS_SAMPLE_RATE as f32).sin()
+                * 4000.0) as i16;
+        for _ in 0..channels {
+            samples.push(sample);
+        }
+    }
+    mghub_core::streaming::pcm_i16_to_le(&samples)
+}
+
+#[tokio::test]
+async fn streams_opus_audio_and_stops_from_both_sides() {
+    let mut pair = pair_nodes("audio").await;
+    let mut host_rx = pair.host.subscribe();
+    let listener = Arc::new(RecordingListener::default());
+    pair.joiner.set_media_listener(listener.clone());
+
+    // Invalid identifiers and parameters fail before anything hits the wire.
+    assert!(pair
+        .host
+        .start_stream(&pair.joiner_id, StreamKind::Audio, Some(3), None, None, None)
+        .await
+        .is_err());
+    assert!(pair
+        .host
+        .start_stream(
+            &pair.joiner_id,
+            StreamKind::Audio,
+            Some(2),
+            Some(44_100),
+            None,
+            None,
+        )
+        .await
+        .is_err());
+
+    let channels = 2u8;
+    let stream_id = pair
+        .host
+        .start_stream(
+            &pair.joiner_id,
+            StreamKind::Audio,
+            Some(channels),
+            Some(OPUS_SAMPLE_RATE),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let host_active = wait_until(&mut host_rx, "host audio stream active", |s| {
+        s.streams.iter().any(|stream| {
+            stream.id == stream_id
+                && stream.direction == StreamDirection::Send
+                && stream.status == StreamStatus::Active
+                && stream.channels == Some(channels)
+                && stream.sample_rate == Some(OPUS_SAMPLE_RATE)
+        })
+    })
+    .await;
+    assert_eq!(host_active.streams.len(), 1);
+    wait_until(&mut pair.joiner_rx, "joiner audio stream active", |s| {
+        s.streams.iter().any(|stream| {
+            stream.id == stream_id
+                && stream.direction == StreamDirection::Receive
+                && stream.status == StreamStatus::Active
+                && stream.kind == StreamKind::Audio
+        })
+    })
+    .await;
+
+    // Feed enough 20 ms frames to pass the jitter-buffer prefill.
+    let pcm = test_tone_pcm(channels);
+    let frame_bytes = AudioCodecParams::new(channels).frame_bytes();
+    assert_eq!(pcm.len(), frame_bytes);
+    for _ in 0..6 {
+        pair.host
+            .send_media_frame(&stream_id, MediaFrame::Audio(pcm.clone()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if listener
+                .audio
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, frame, rate, ch)| {
+                    id == &stream_id
+                        && frame.len() == frame_bytes
+                        && *rate == OPUS_SAMPLE_RATE
+                        && *ch == channels
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for decoded audio frame");
+
+    // Sender stops: both sides converge on Ended and the sink is released.
+    pair.host.stop_stream(&stream_id);
+    wait_until(&mut host_rx, "host stream ended", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Ended)
+    })
+    .await;
+    wait_until(&mut pair.joiner_rx, "joiner stream ended", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Ended)
+    })
+    .await;
+    assert!(pair
+        .host
+        .send_media_frame(&stream_id, MediaFrame::Audio(pcm.clone()))
+        .is_err());
+
+    // Receiver-initiated stop propagates to the sender.
+    let second_id = pair
+        .host
+        .start_stream(&pair.joiner_id, StreamKind::Audio, None, None, None, None)
+        .await
+        .unwrap();
+    wait_until(&mut host_rx, "second host stream active", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == second_id && stream.status == StreamStatus::Active)
+    })
+    .await;
+    wait_until(&mut pair.joiner_rx, "second joiner stream active", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == second_id && stream.status == StreamStatus::Active)
+    })
+    .await;
+    pair.joiner.stop_stream(&second_id);
+    wait_until(&mut host_rx, "sender sees receiver stop", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == second_id && stream.status == StreamStatus::Ended)
+    })
+    .await;
+    wait_until(&mut pair.joiner_rx, "receiver stream ended", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == second_id && stream.status == StreamStatus::Ended)
+    })
+    .await;
+
+    shutdown_pair(pair).await;
+}
+
+#[tokio::test]
+async fn streams_video_and_enforces_media_permissions_and_dimensions() {
+    let mut pair = pair_nodes("video").await;
+    let mut host_rx = pair.host.subscribe();
+    let listener = Arc::new(RecordingListener::default());
+    pair.joiner.set_media_listener(listener.clone());
+
+    // Video stream negotiation and JPEG frame forwarding.
+    let stream_id = pair
+        .host
+        .start_stream(
+            &pair.joiner_id,
+            StreamKind::Video,
+            None,
+            None,
+            Some(640),
+            Some(480),
+        )
+        .await
+        .unwrap();
+    wait_until(&mut host_rx, "host video active", |s| {
+        s.streams.iter().any(|stream| {
+            stream.id == stream_id
+                && stream.kind == StreamKind::Video
+                && stream.status == StreamStatus::Active
+                && stream.width == Some(640)
+                && stream.height == Some(480)
+        })
+    })
+    .await;
+    wait_until(&mut pair.joiner_rx, "joiner video active", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Active)
+    })
+    .await;
+    let jpeg = vec![0xff, 0xd8, 0xff, 0xd9];
+    pair.host
+        .send_media_frame(
+            &stream_id,
+            MediaFrame::Video {
+                jpeg: jpeg.clone(),
+                width: 640,
+                height: 480,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if listener.video.lock().unwrap().iter().any(
+                |(id, frame, width, height)| {
+                    id == &stream_id
+                        && frame == &jpeg
+                        && *width == 640
+                        && *height == 480
+                },
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for video frame");
+    pair.host.stop_stream(&stream_id);
+    wait_until(&mut host_rx, "video ended", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Ended)
+    })
+    .await;
+
+    // Dimension validation happens before dialing the peer.
+    assert!(pair
+        .host
+        .start_stream(&pair.joiner_id, StreamKind::Video, None, None, None, None)
+        .await
+        .is_err());
+    assert!(pair
+        .host
+        .start_stream(
+            &pair.joiner_id,
+            StreamKind::Video,
+            None,
+            None,
+            Some(0),
+            Some(480)
+        )
+        .await
+        .is_err());
+    assert!(pair
+        .host
+        .start_stream(
+            &pair.joiner_id,
+            StreamKind::Video,
+            None,
+            None,
+            Some(9000),
+            Some(480)
+        )
+        .await
+        .is_err());
+    assert!(pair
+        .host
+        .start_stream(
+            &pair.joiner_id,
+            StreamKind::Audio,
+            Some(0),
+            None,
+            None,
+            None
+        )
+        .await
+        .is_err());
+
+    // Revoking PERM_AUDIO makes the receiver decline the stream.
+    pair.joiner
+        .set_permission(&pair.host_id, PERM_AUDIO, false)
+        .await
+        .unwrap();
+    wait_until(&mut pair.joiner_rx, "audio permission revoked", |s| {
+        s.devices
+            .iter()
+            .any(|d| d.id == pair.host_id && d.permissions & PERM_AUDIO == 0)
+    })
+    .await;
+    let declined_id = pair
+        .host
+        .start_stream(&pair.joiner_id, StreamKind::Audio, None, None, None, None)
+        .await
+        .unwrap();
+    let declined = wait_until(&mut host_rx, "declined stream failed", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == declined_id && stream.status == StreamStatus::Failed)
+    })
+    .await;
+    let failed = declined
+        .streams
+        .iter()
+        .find(|stream| stream.id == declined_id)
+        .unwrap();
+    assert!(failed.error.as_deref().unwrap_or("").contains("Declined"));
+    assert!(pair
+        .joiner
+        .state()
+        .streams
+        .iter()
+        .all(|stream| stream.id != declined_id));
+
+    // Re-enabling permission allows a new audio stream again.
+    pair.joiner
+        .set_permission(&pair.host_id, PERM_AUDIO, true)
+        .await
+        .unwrap();
+    let accepted_id = pair
+        .host
+        .start_stream(&pair.joiner_id, StreamKind::Audio, None, None, None, None)
+        .await
+        .unwrap();
+    wait_until(&mut host_rx, "re-enabled audio active", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == accepted_id && stream.status == StreamStatus::Active)
+    })
+    .await;
+    pair.host.stop_stream(&accepted_id);
+    wait_until(&mut host_rx, "re-enabled audio ended", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == accepted_id && stream.status == StreamStatus::Ended)
+    })
+    .await;
+
+    shutdown_pair(pair).await;
+}
+
+#[tokio::test]
+async fn disconnecting_or_forgetting_peer_ends_media_streams() {
+    let mut pair = pair_nodes("stream-disconnect").await;
+    let mut host_rx = pair.host.subscribe();
+
+    let stream_id = pair
+        .host
+        .start_stream(&pair.joiner_id, StreamKind::Audio, None, None, None, None)
+        .await
+        .unwrap();
+    wait_until(&mut host_rx, "stream active before disconnect", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Active)
+    })
+    .await;
+    wait_until(&mut pair.joiner_rx, "receiver active before disconnect", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Active)
+    })
+    .await;
+
+    // Dropping the peer's node closes its control connection.
+    pair.joiner.shutdown().await;
+    let state = wait_until(&mut host_rx, "stream failed on disconnect", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Failed)
+    })
+    .await;
+    let stream = state
+        .streams
+        .iter()
+        .find(|stream| stream.id == stream_id)
+        .unwrap();
+    assert!(stream
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("disconnected"));
+    assert!(pair
+        .host
+        .send_media_frame(&stream_id, MediaFrame::Audio(vec![0; 3840]))
+        .is_err());
+
+    pair.host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&pair.dir_a);
+    let _ = std::fs::remove_dir_all(&pair.dir_b);
+
+    // Forgetting a device also terminates live streams locally.
+    let pair = pair_nodes("stream-forget").await;
+    let mut host_rx = pair.host.subscribe();
+    let stream_id = pair
+        .host
+        .start_stream(&pair.joiner_id, StreamKind::Audio, None, None, None, None)
+        .await
+        .unwrap();
+    wait_until(&mut host_rx, "stream active before forget", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Active)
+    })
+    .await;
+    pair.host.forget_device(&pair.joiner_id);
+    let state = wait_until(&mut host_rx, "stream ended on forget", |s| {
+        s.streams
+            .iter()
+            .any(|stream| stream.id == stream_id && stream.status == StreamStatus::Ended)
+    })
+    .await;
+    assert!(state.devices.is_empty());
+    assert!(pair
+        .host
+        .send_media_frame(&stream_id, MediaFrame::Audio(vec![0; 3840]))
+        .is_err());
 
     shutdown_pair(pair).await;
 }

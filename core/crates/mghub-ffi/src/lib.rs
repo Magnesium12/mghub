@@ -13,7 +13,11 @@ use std::sync::{Arc, Mutex};
 use mghub_core::state::{
     self as core_state, ClipboardView, DeviceStatus, DeviceView, FindRequestView,
     LockPromptView, LockRequestView, NodeState, NotificationView, OpenUrlView, PairingUi,
+    StreamDirection as CoreStreamDirection, StreamStatus as CoreStreamStatus,
+    StreamView as CoreStreamView,
 };
+use mghub_core::config::engine as engine_config;
+use mghub_core::streaming::{MediaFrame, MediaListener as CoreMediaListener};
 use mghub_core::{Node, NodeConfig};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -204,6 +208,80 @@ impl From<&core_state::TransferView> for TransferInfo {
     }
 }
 
+/// Kind of one-way media stream.
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum StreamKind {
+    /// Opus-encoded audio at 48 kHz / 20 ms frames.
+    Audio,
+    /// JPEG-encoded screen frames.
+    Video,
+}
+
+/// Direction of a media stream relative to this device.
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum StreamDirection {
+    Send,
+    Receive,
+}
+
+/// Lifecycle of a media stream.
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum StreamStatus {
+    Pending,
+    Active,
+    Ended,
+    Failed,
+}
+
+/// An audio or screen stream shown in the UI.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct StreamInfo {
+    pub id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub kind: StreamKind,
+    pub direction: StreamDirection,
+    pub status: StreamStatus,
+    /// Human-readable failure reason, when `status` is failed.
+    pub error: Option<String>,
+    /// Video source dimensions, when known.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Audio channel count, when known.
+    pub channels: Option<u8>,
+    /// Audio sample rate in Hz, when known.
+    pub sample_rate: Option<u32>,
+}
+
+impl From<&CoreStreamView> for StreamInfo {
+    fn from(v: &CoreStreamView) -> Self {
+        Self {
+            id: v.id.clone(),
+            peer_id: v.peer_id.clone(),
+            peer_name: v.peer_name.clone(),
+            kind: match v.kind {
+                core_state::StreamKind::Audio => StreamKind::Audio,
+                core_state::StreamKind::Video => StreamKind::Video,
+            },
+            direction: match v.direction {
+                CoreStreamDirection::Send => StreamDirection::Send,
+                CoreStreamDirection::Receive => StreamDirection::Receive,
+            },
+            status: match v.status {
+                CoreStreamStatus::Pending => StreamStatus::Pending,
+                CoreStreamStatus::Active => StreamStatus::Active,
+                CoreStreamStatus::Ended => StreamStatus::Ended,
+                CoreStreamStatus::Failed => StreamStatus::Failed,
+            },
+            error: v.error.clone(),
+            width: v.width,
+            height: v.height,
+            channels: v.channels,
+            sample_rate: v.sample_rate,
+        }
+    }
+}
+
 /// Latest clipboard text received from a paired peer.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ClipboardInfo {
@@ -345,6 +423,8 @@ pub struct HubState {
     pub devices: Vec<DeviceInfo>,
     pub nearby: Vec<DeviceInfo>,
     pub transfers: Vec<TransferInfo>,
+    /// Active and recently finished audio/video streams.
+    pub streams: Vec<StreamInfo>,
     pub clipboard: Option<ClipboardInfo>,
     pub notification: Option<NotificationInfo>,
     pub lock_prompt: Option<LockPromptInfo>,
@@ -369,6 +449,7 @@ impl From<&NodeState> for HubState {
             devices: s.devices.iter().map(DeviceInfo::from).collect(),
             nearby: s.nearby.iter().map(DeviceInfo::from).collect(),
             transfers: s.transfers.iter().map(TransferInfo::from).collect(),
+            streams: s.streams.iter().map(StreamInfo::from).collect(),
             clipboard: s.clipboard.as_ref().map(ClipboardInfo::from),
             notification: s.notification.as_ref().map(NotificationInfo::from),
             lock_prompt: s.lock_prompt.as_ref().map(LockPromptInfo::from),
@@ -418,6 +499,32 @@ pub trait StateListener: Send + Sync {
     fn on_state(&self, state: HubState);
 }
 
+/// Implemented on the platform side to play back decoded audio and present
+/// received screen frames. Callbacks arrive on a core worker thread; they must
+/// enqueue quickly and never block on audio-device or UI I/O.
+#[uniffi::export(with_foreign)]
+pub trait MediaListener: Send + Sync {
+    /// One decoded 20 ms frame of interleaved PCM16 little-endian audio.
+    fn on_audio_frame(&self, stream_id: String, pcm: Vec<u8>, sample_rate: u32, channels: u8);
+    /// One JPEG screen frame with its pixel dimensions.
+    fn on_video_frame(&self, stream_id: String, jpeg: Vec<u8>, width: u32, height: u32);
+}
+
+/// Bridges the foreign callback object into the core `MediaListener` trait.
+struct FfiMediaListener(Arc<dyn MediaListener>);
+
+impl CoreMediaListener for FfiMediaListener {
+    fn on_audio_frame(&self, stream_id: &str, pcm: Vec<u8>, sample_rate: u32, channels: u8) {
+        self.0
+            .on_audio_frame(stream_id.to_string(), pcm, sample_rate, channels);
+    }
+
+    fn on_video_frame(&self, stream_id: &str, jpeg: Vec<u8>, width: u32, height: u32) {
+        self.0
+            .on_video_frame(stream_id.to_string(), jpeg, width, height);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Node object
 // ---------------------------------------------------------------------------
@@ -444,7 +551,7 @@ impl MghubNode {
         enable_mdns: bool,
     ) -> Result<Arc<Self>, MghubError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(engine_config::RUNTIME_WORKER_THREADS)
             .thread_name("mghub")
             .enable_all()
             .build()
@@ -567,6 +674,74 @@ impl MghubNode {
     /// Cancel a pending or active transfer and notify the peer.
     pub fn cancel_transfer(&self, transfer_id: String) {
         self.require_node().cancel_transfer(&transfer_id);
+    }
+
+    // ----- audio / screen streams -----------------------------------------
+
+    /// Install (or replace) the platform media listener that plays decoded
+    /// audio and consumes received screen frames.
+    pub fn set_media_listener(&self, listener: Arc<dyn MediaListener>) {
+        self.require_node()
+            .set_media_listener(Arc::new(FfiMediaListener(listener)));
+    }
+
+    /// Request a one-way audio or screen stream to a paired online device.
+    /// Returns the new stream id immediately; acceptance arrives in state.
+    pub async fn start_stream(
+        &self,
+        device_id: String,
+        kind: StreamKind,
+        channels: Option<u8>,
+        sample_rate: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<String, MghubError> {
+        let node = self.require_node();
+        let core_kind = match kind {
+            StreamKind::Audio => mghub_core::protocol::StreamKind::Audio,
+            StreamKind::Video => mghub_core::protocol::StreamKind::Video,
+        };
+        Ok(node
+            .start_stream(
+                &device_id,
+                core_kind,
+                channels,
+                sample_rate,
+                width,
+                height,
+            )
+            .await?)
+    }
+
+    /// Stop a pending or active stream and notify the peer.
+    pub fn stop_stream(&self, stream_id: String) {
+        self.require_node().stop_stream(&stream_id);
+    }
+
+    /// Queue captured PCM16 little-endian audio (48 kHz) for an outgoing stream.
+    pub fn push_audio_frame(&self, stream_id: String, pcm: Vec<u8>) -> Result<(), MghubError> {
+        self.require_node()
+            .send_media_frame(&stream_id, MediaFrame::Audio(pcm))?;
+        Ok(())
+    }
+
+    /// Queue one JPEG screen frame for an outgoing video stream.
+    pub fn push_video_frame(
+        &self,
+        stream_id: String,
+        jpeg: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), MghubError> {
+        self.require_node().send_media_frame(
+            &stream_id,
+            MediaFrame::Video {
+                jpeg,
+                width,
+                height,
+            },
+        )?;
+        Ok(())
     }
 
     // ----- clipboard -------------------------------------------------------

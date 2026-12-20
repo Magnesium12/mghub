@@ -11,7 +11,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import uniffi.mghub_ffi.TransferDirection
 import uniffi.mghub_ffi.TransferInfo
 import uniffi.mghub_ffi.TransferStatus
@@ -44,7 +43,7 @@ internal fun TransferRow(
                     val fraction = progressFraction(transfer)
                     LinearProgressIndicator(
                         progress = { fraction },
-                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = UiConfig.PROGRESS_TOP_PADDING),
                     )
                 }
             }

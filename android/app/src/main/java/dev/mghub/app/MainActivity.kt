@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -47,6 +48,37 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* optional */ }
 
+    /** Device awaiting the audio-cast consent flow. */
+    private var pendingCastDeviceId: String? = null
+
+    /** Android requires microphone permission for playback capture. */
+    private val recordAudioPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                launchProjectionConsent()
+            } else {
+                pendingCastDeviceId = null
+                Toast.makeText(
+                    this,
+                    "Microphone permission is required to capture audio playback",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+
+    /** Each audio cast asks the user for screen/audio capture consent. */
+    private val projectionConsent =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val deviceId = pendingCastDeviceId
+            pendingCastDeviceId = null
+            val data = result.data
+            if (deviceId != null && result.resultCode == RESULT_OK && data != null) {
+                HubService.startAudioCast(this, deviceId, result.resultCode, data)
+            } else if (deviceId != null) {
+                Toast.makeText(this, "Audio cast cancelled", Toast.LENGTH_SHORT).show()
+            }
+        }
+
     /** A file shared into mghub (`ACTION_SEND`), consumed by the Compose tree. */
     private var sharedUri by mutableStateOf<Uri?>(null)
     /** Text shared into mghub (`ACTION_SEND` `text/plain`). */
@@ -59,6 +91,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingCastDeviceId = savedInstanceState?.getString(STATE_PENDING_CAST_DEVICE_ID)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -80,9 +113,15 @@ class MainActivity : ComponentActivity() {
                     sharedText = sharedText,
                     onTextShareHandled = { sharedText = null },
                     openClipboardRequest = openClipboardRequest,
+                    onCastAudio = { deviceId -> requestAudioCast(deviceId) },
                 )
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingCastDeviceId?.let { outState.putString(STATE_PENDING_CAST_DEVICE_ID, it) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -167,12 +206,43 @@ class MainActivity : ComponentActivity() {
         pendingClipboardPeer = null
     }
 
+    /** Begin the consent flow for casting this device's audio to `deviceId`. */
+    private fun requestAudioCast(deviceId: String) {
+        pendingCastDeviceId = deviceId
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            recordAudioPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        launchProjectionConsent()
+    }
+
+    private fun launchProjectionConsent() {
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (manager == null) {
+            pendingCastDeviceId = null
+            Toast.makeText(this, "Audio capture is unavailable on this device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            projectionConsent.launch(manager.createScreenCaptureIntent())
+        } catch (t: Throwable) {
+            pendingCastDeviceId = null
+            Toast.makeText(
+                this,
+                t.message ?: "Could not request audio capture consent",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
     companion object {
         const val EXTRA_CLIPBOARD_TEXT = "dev.mghub.app.extra.CLIPBOARD_TEXT"
         const val EXTRA_CLIPBOARD_PEER = "dev.mghub.app.extra.CLIPBOARD_PEER"
         const val EXTRA_FIND_PEER = "dev.mghub.app.extra.FIND_PEER"
         const val EXTRA_OPEN_URL = "dev.mghub.app.extra.OPEN_URL"
         const val EXTRA_OPEN_ACCESSIBILITY = "dev.mghub.app.extra.OPEN_ACCESSIBILITY"
+        private const val STATE_PENDING_CAST_DEVICE_ID =
+            "dev.mghub.app.state.PENDING_CAST_DEVICE_ID"
     }
 }
 
@@ -188,9 +258,9 @@ private sealed interface Screen {
 @Composable
 fun MghubTheme(content: @Composable () -> Unit) {
     val scheme = if (isSystemInDarkTheme()) {
-        darkColorScheme(primary = Color(0xFF8CC8FF))
+        darkColorScheme(primary = UiConfig.DARK_PRIMARY)
     } else {
-        lightColorScheme(primary = Color(0xFF1B6FC4))
+        lightColorScheme(primary = UiConfig.LIGHT_PRIMARY)
     }
     MaterialTheme(colorScheme = scheme, content = content)
 }
@@ -202,6 +272,7 @@ fun MghubApp(
     sharedText: String? = null,
     onTextShareHandled: () -> Unit = {},
     openClipboardRequest: Int = 0,
+    onCastAudio: (String) -> Unit = {},
 ) {
     val state by HubService.state.collectAsState()
     val serviceError by HubService.error.collectAsState()
@@ -260,7 +331,7 @@ fun MghubApp(
     // Local errors disappear on their own.
     LaunchedEffect(localError) {
         val message = localError ?: return@LaunchedEffect
-        delay(8000)
+        delay(UiConfig.ERROR_BANNER_TIMEOUT_MS)
         if (localError == message) localError = null
     }
 
@@ -313,6 +384,8 @@ fun MghubApp(
                     }
                 },
                 onCancelTransfer = { id -> HubService.node?.cancelTransfer(id) },
+                onCastAudio = onCastAudio,
+                onStopStream = { id -> runAction { it.stopStream(id) } },
             )
 
             Screen.Pair -> PairScreen(

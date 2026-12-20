@@ -18,9 +18,18 @@ pub const PERM_AUDIO: u32 = 1 << 4;
 pub const PERM_FIND: u32 = 1 << 5;
 pub const PERM_URL: u32 = 1 << 6;
 pub const PERM_STATUS: u32 = 1 << 7;
+/// Permission for a peer to send screen/video frames to this device.
+pub const PERM_SCREEN: u32 = 1 << 8;
 
-pub const PERM_ALL: u32 =
-    PERM_FILES | PERM_CLIPBOARD | PERM_NOTIFY | PERM_LOCK | PERM_AUDIO | PERM_FIND | PERM_URL | PERM_STATUS;
+pub const PERM_ALL: u32 = PERM_FILES
+    | PERM_CLIPBOARD
+    | PERM_NOTIFY
+    | PERM_LOCK
+    | PERM_AUDIO
+    | PERM_FIND
+    | PERM_URL
+    | PERM_STATUS
+    | PERM_SCREEN;
 
 /// Permissions granted to a newly paired device.
 // Clipboard is opt-in per peer because clipboard contents are sensitive; the

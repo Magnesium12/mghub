@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::config::transfer as cfg;
 use crate::error::{Error, Result};
 use crate::protocol::{read_message, write_message, Message, TransferComplete};
 
@@ -28,7 +29,7 @@ use crate::protocol::{read_message, write_message, Message, TransferComplete};
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 
 /// Maximum accepted file-name length in bytes (typical filesystem limit).
-const MAX_FILE_NAME_LEN: usize = 255;
+const MAX_FILE_NAME_LEN: usize = cfg::MAX_FILE_NAME_LEN;
 
 /// Check that a peer-supplied file name is a plain name, not a path.
 ///
@@ -57,7 +58,7 @@ pub fn validate_file_name(name: &str) -> Result<()> {
 /// peer-supplied id must never contain path separators or dots.
 pub fn validate_transfer_id(id: &str) -> Result<()> {
     if id.is_empty()
-        || id.len() > 128
+        || id.len() > cfg::MAX_TRANSFER_ID_LEN
         || !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -80,7 +81,7 @@ pub fn pick_destination(dir: &Path, file_name: &str, reserved: &[PathBuf]) -> Pa
     let path = Path::new(file_name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
     let ext = path.extension().and_then(|s| s.to_str());
-    for n in 1..10_000u32 {
+    for n in 1..cfg::MAX_COLLISION_SUFFIX {
         let name = match ext {
             Some(ext) => format!("{stem} ({n}).{ext}"),
             None => format!("{stem} ({n})"),

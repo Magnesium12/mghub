@@ -79,7 +79,7 @@ fun ScannerScreen(
     val currentOnScanned by rememberUpdatedState(onScanned)
     LaunchedEffect(locked) {
         if (locked) {
-            delay(2500)
+            delay(UiConfig.SCANNER_LOCK_MS)
             locked = false
         }
     }
@@ -98,7 +98,7 @@ fun ScannerScreen(
             }
         } else {
             Column(
-                modifier = Modifier.align(Alignment.Center).padding(32.dp),
+                modifier = Modifier.align(Alignment.Center).padding(UiConfig.SCANNER_ERROR_PADDING),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (granted) {
@@ -114,7 +114,7 @@ fun ScannerScreen(
                         color = Color.White,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.padding(6.dp))
+                    Spacer(Modifier.padding(UiConfig.SCANNER_HINT_SPACING))
                     Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
                         Text("Allow camera")
                     }
@@ -125,7 +125,7 @@ fun ScannerScreen(
         // Top bar and hint overlay.
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = UiConfig.SCANNER_BAR_PADDING, vertical = UiConfig.SCANNER_BAR_PADDING),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(onClick = onBack) {
@@ -143,7 +143,7 @@ fun ScannerScreen(
                 text = "Point the camera at the QR code shown on the other device",
                 color = Color.White,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                modifier = Modifier.fillMaxWidth().padding(UiConfig.SCANNER_HINT_PADDING),
             )
         }
     }
@@ -172,11 +172,14 @@ private fun CameraPreview(
         val providerFuture = ProcessCameraProvider.getInstance(context)
         val mainExecutor = ContextCompat.getMainExecutor(context)
         val analysisExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val disposed = java.util.concurrent.atomic.AtomicBoolean(false)
         var provider: ProcessCameraProvider? = null
 
         val listener = Runnable {
+            if (disposed.get()) return@Runnable
             try {
                 val cameraProvider = providerFuture.get()
+                if (disposed.get()) return@Runnable
                 provider = cameraProvider
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
@@ -202,12 +205,13 @@ private fun CameraPreview(
                 )
             } catch (e: Exception) {
                 Log.w("mghub", "camera start failed", e)
-                onError()
+                if (!disposed.get()) onError()
             }
         }
         providerFuture.addListener(listener, mainExecutor)
 
         onDispose {
+            disposed.set(true)
             analysisExecutor.shutdown()
             runCatching { provider?.unbindAll() }
         }

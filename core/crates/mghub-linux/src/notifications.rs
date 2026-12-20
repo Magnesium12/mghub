@@ -14,6 +14,8 @@ use mghub_core::notification::preview;
 use mghub_core::state::NotificationView;
 use mghub_core::Node;
 
+use crate::config::adapters;
+
 /// Start forwarding core notification revisions to the desktop.
 pub fn start(node: Arc<Node>, rt: tokio::runtime::Handle) {
     let (tx, rx) = mpsc::channel::<NotificationView>();
@@ -70,12 +72,12 @@ fn format_notification(note: &NotificationView) -> (String, String) {
     let summary = if note.title.trim().is_empty() {
         format!("{app} · from {}", note.peer_name)
     } else {
-        format!("{app}: {}", preview(&note.title, 80))
+        format!("{app}: {}", preview(&note.title, adapters::NOTIFICATION_TITLE_PREVIEW))
     };
     let body = if note.body.trim().is_empty() {
         format!("From {}", note.peer_name)
     } else {
-        format!("{} · from {}", preview(&note.body, 240), note.peer_name)
+        format!("{} · from {}", preview(&note.body, adapters::NOTIFICATION_BODY_PREVIEW), note.peer_name)
     };
     (summary, body)
 }

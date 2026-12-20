@@ -60,6 +60,7 @@ impl ProgressReporter {
 pub(super) async fn run_send_task(
     client_config: Arc<ClientConfig>,
     addr: SocketAddr,
+    expected_pin: String,
     transfer_id: String,
     path: PathBuf,
     file_size: u64,
@@ -69,6 +70,11 @@ pub(super) async fn run_send_task(
         let mut conn = timeout(HANDSHAKE_TIMEOUT, transport::connect(&client_config, addr))
             .await
             .map_err(|_| Error::Timeout)??;
+        if conn.peer_pin != expected_pin {
+            return Err(Error::Certificate(
+                "data connection peer key mismatch".into(),
+            ));
+        }
         write_message(
             &mut conn,
             &Message::TransferOpen(TransferOpen {

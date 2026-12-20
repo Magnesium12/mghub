@@ -12,3 +12,4 @@ internal val PERM_AUDIO: UInt = 1u shl 4
 internal val PERM_FIND: UInt = 1u shl 5
 internal val PERM_URL: UInt = 1u shl 6
 internal val PERM_STATUS: UInt = 1u shl 7
+internal val PERM_SCREEN: UInt = 1u shl 8

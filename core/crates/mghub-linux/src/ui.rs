@@ -14,13 +14,19 @@ use async_channel::{Receiver, Sender};
 use gtk::glib;
 use gtk::{Align, Orientation};
 
-use mghub_core::state::{DeviceStatus, NodeState, PairingUi};
+use mghub_core::config::stream as stream_config;
+use mghub_core::state::{
+    DeviceStatus, NodeState, PairingUi, StreamDirection, StreamKind, StreamStatus, StreamView,
+};
 use mghub_core::trust::{
-    PERM_CLIPBOARD, PERM_FIND, PERM_LOCK, PERM_NOTIFY, PERM_STATUS, PERM_URL,
+    PERM_AUDIO, PERM_CLIPBOARD, PERM_FIND, PERM_LOCK, PERM_NOTIFY, PERM_SCREEN, PERM_STATUS,
+    PERM_URL,
 };
 use mghub_core::{Node, Result as CoreResult};
 
+use crate::config::ui as ui_config;
 use crate::qr_view::QrView;
+use crate::streams::MediaHub;
 use crate::transfer_actions;
 use crate::transfer_ui;
 
@@ -37,6 +43,7 @@ pub fn build(
     app: &adw::Application,
     node: Arc<Node>,
     rt: tokio::runtime::Handle,
+    media: Arc<MediaHub>,
     ui_tx: Sender<UiMessage>,
     ui_rx: Receiver<UiMessage>,
 ) -> Rc<Ui> {
@@ -44,8 +51,8 @@ pub fn build(
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .default_width(480)
-        .default_height(760)
+        .default_width(ui_config::WINDOW_WIDTH)
+        .default_height(ui_config::WINDOW_HEIGHT)
         .build();
 
     // ----- header / layout -------------------------------------------------
@@ -75,11 +82,11 @@ pub fn build(
     toolbar.add_top_bar(&banner);
 
     // ----- devices page ----------------------------------------------------
-    let devices_box = gtk::Box::new(Orientation::Vertical, 18);
-    devices_box.set_margin_top(18);
-    devices_box.set_margin_bottom(18);
-    devices_box.set_margin_start(18);
-    devices_box.set_margin_end(18);
+    let devices_box = gtk::Box::new(Orientation::Vertical, ui_config::SPACING_LARGE);
+    devices_box.set_margin_top(ui_config::CONTENT_MARGIN);
+    devices_box.set_margin_bottom(ui_config::CONTENT_MARGIN);
+    devices_box.set_margin_start(ui_config::CONTENT_MARGIN);
+    devices_box.set_margin_end(ui_config::CONTENT_MARGIN);
 
     let paired_empty = gtk::Label::new(Some(
         "No paired devices yet. Use “Pair device” to connect one on your network.",
@@ -87,8 +94,8 @@ pub fn build(
     paired_empty.add_css_class("dim-label");
     paired_empty.set_wrap(true);
     paired_empty.set_justify(gtk::Justification::Center);
-    paired_empty.set_margin_top(12);
-    paired_empty.set_margin_bottom(12);
+    paired_empty.set_margin_top(ui_config::SPACING);
+    paired_empty.set_margin_bottom(ui_config::SPACING);
     devices_box.append(&paired_empty);
 
     let paired_group = adw::PreferencesGroup::builder()
@@ -114,12 +121,19 @@ pub fn build(
     transfers_group.set_visible(false);
     devices_box.append(&transfers_group);
 
+    // Media streams: pending/active audio or screen casts and recent results.
+    let streams_group = adw::PreferencesGroup::builder()
+        .title("Media streams")
+        .build();
+    streams_group.set_visible(false);
+    devices_box.append(&streams_group);
+
     let self_label = gtk::Label::new(None);
     self_label.add_css_class("dim-label");
     self_label.add_css_class("caption");
     self_label.set_wrap(true);
     self_label.set_justify(gtk::Justification::Center);
-    self_label.set_margin_top(6);
+    self_label.set_margin_top(ui_config::SPACING_SMALL);
     devices_box.append(&self_label);
 
     let devices_scroll = gtk::ScrolledWindow::new();
@@ -151,7 +165,7 @@ pub fn build(
     entry.set_hexpand(true);
     let join_btn = gtk::Button::with_label("Join");
     join_btn.set_valign(Align::Center);
-    let join_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let join_row = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
     join_row.append(&entry);
     join_row.append(&join_btn);
     idle_col.append(&join_row);
@@ -189,10 +203,10 @@ pub fn build(
     offer_payload.set_wrap(true);
     offer_payload.set_wrap_mode(gtk::pango::WrapMode::Char);
     offer_payload.set_justify(gtk::Justification::Center);
-    offer_payload.set_max_width_chars(44);
+    offer_payload.set_max_width_chars(ui_config::OFFER_PAYLOAD_MAX_CHARS);
     offer_col.append(&offer_payload);
 
-    let offer_buttons = gtk::Box::new(Orientation::Horizontal, 10);
+    let offer_buttons = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_BUTTONS);
     offer_buttons.set_halign(Align::Center);
     let copy_btn = gtk::Button::with_label("Copy link");
     let offer_cancel_btn = gtk::Button::with_label("Cancel");
@@ -220,7 +234,7 @@ pub fn build(
     let incoming_code = gtk::Label::new(None);
     incoming_code.add_css_class("pair-code");
     incoming_col.append(&incoming_code);
-    let incoming_buttons = gtk::Box::new(Orientation::Horizontal, 10);
+    let incoming_buttons = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_BUTTONS);
     incoming_buttons.set_halign(Align::Center);
     let incoming_reject = gtk::Button::with_label("Reject");
     let incoming_accept = gtk::Button::with_label("Accept");
@@ -246,7 +260,7 @@ pub fn build(
     let joining_code = gtk::Label::new(None);
     joining_code.add_css_class("pair-code");
     joining_col.append(&joining_code);
-    let joining_actions = gtk::Box::new(Orientation::Horizontal, 10);
+    let joining_actions = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_BUTTONS);
     joining_actions.set_halign(Align::Center);
     let joining_reject = gtk::Button::with_label("Cancel");
     let joining_confirm = gtk::Button::with_label("Confirm code");
@@ -254,7 +268,7 @@ pub fn build(
     joining_actions.append(&joining_reject);
     joining_actions.append(&joining_confirm);
     joining_col.append(&joining_actions);
-    let joining_waiting = gtk::Box::new(Orientation::Horizontal, 10);
+    let joining_waiting = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_BUTTONS);
     joining_waiting.set_halign(Align::Center);
     let spinner = gtk::Spinner::new();
     spinner.start();
@@ -281,6 +295,7 @@ pub fn build(
     let ui = Rc::new(Ui {
         node: node.clone(),
         rt: rt.clone(),
+        media: media.clone(),
         ui_tx: ui_tx.clone(),
         window,
         root_stack,
@@ -297,6 +312,8 @@ pub fn build(
         nearby_rows: RefCell::new(Vec::new()),
         transfers_group,
         transfer_rows: RefCell::new(Vec::new()),
+        streams_group,
+        stream_rows: RefCell::new(Vec::new()),
         pair_stack,
         entry,
         qr,
@@ -428,6 +445,7 @@ pub fn build(
 pub struct Ui {
     node: Arc<Node>,
     rt: tokio::runtime::Handle,
+    media: Arc<MediaHub>,
     ui_tx: Sender<UiMessage>,
     window: adw::ApplicationWindow,
     root_stack: gtk::Stack,
@@ -444,6 +462,8 @@ pub struct Ui {
     nearby_rows: RefCell<Vec<gtk::Widget>>,
     transfers_group: adw::PreferencesGroup,
     transfer_rows: RefCell<Vec<gtk::Widget>>,
+    streams_group: adw::PreferencesGroup,
+    stream_rows: RefCell<Vec<gtk::Widget>>,
     pair_stack: gtk::Stack,
     entry: gtk::Entry,
     qr: QrView,
@@ -539,6 +559,7 @@ impl Ui {
     // ----- state rendering -------------------------------------------------
 
     fn update_state(&self, state: &NodeState) {
+        self.media.sync_state(state);
         self.render_devices(state);
         self.check_find_request(state);
         self.check_lock_prompt(state);
@@ -699,8 +720,8 @@ impl Ui {
                 }
                 row.add_suffix(&send);
                 let permissions = gtk::Grid::new();
-                permissions.set_row_spacing(2);
-                permissions.set_column_spacing(10);
+                permissions.set_row_spacing(ui_config::SPACING_TINY as u32);
+                permissions.set_column_spacing(ui_config::PERMISSION_GRID_COLUMN_SPACING);
                 permissions.set_valign(Align::Center);
                 let entries = [
                     ("Clipboard", "Allow this device to send clipboard text to this one", PERM_CLIPBOARD),
@@ -709,6 +730,8 @@ impl Ui {
                     ("Find", "Allow this device to ring/find this one", PERM_FIND),
                     ("Links", "Allow this device to open URLs on this one", PERM_URL),
                     ("Status", "Allow this device to share its battery/network status", PERM_STATUS),
+                    ("Audio", "Allow this device to send audio casting to this one", PERM_AUDIO),
+                    ("Screen", "Allow screen streams from this device", PERM_SCREEN),
                 ];
                 for (index, (label, tooltip, permission)) in entries.into_iter().enumerate() {
                     let toggle = permission_toggle(
@@ -721,7 +744,13 @@ impl Ui {
                         self.rt.clone(),
                         self.ui_tx.clone(),
                     );
-                    permissions.attach(&toggle, (index % 2) as i32, (index / 2) as i32, 1, 1);
+                    permissions.attach(
+                        &toggle,
+                        (index as i32) % ui_config::PERMISSION_COLUMNS,
+                        (index as i32) / ui_config::PERMISSION_COLUMNS,
+                        1,
+                        1,
+                    );
                 }
                 row.add_suffix(&permissions);
                 row.add_suffix(&device_actions_menu(
@@ -730,6 +759,7 @@ impl Ui {
                     self.node.clone(),
                     self.rt.clone(),
                     self.ui_tx.clone(),
+                    self.media.clone(),
                 ));
                 let widget: gtk::Widget = row.upcast();
                 self.paired_group.add(&widget);
@@ -784,6 +814,34 @@ impl Ui {
                 }
             }
         }
+
+        self.render_streams(state);
+    }
+
+    fn render_streams(&self, state: &NodeState) {
+        let mut rows = self.stream_rows.borrow_mut();
+        for row in rows.drain(..) {
+            self.streams_group.remove(&row);
+        }
+        self.streams_group.set_visible(!state.streams.is_empty());
+        for stream in state.streams.iter().rev() {
+            let row = adw::ActionRow::builder()
+                .title(stream_title(stream))
+                .subtitle(stream_subtitle(stream))
+                .build();
+            if matches!(stream.status, StreamStatus::Pending | StreamStatus::Active) {
+                let stop = gtk::Button::with_label("Stop");
+                stop.add_css_class("flat");
+                stop.set_valign(Align::Center);
+                let node = self.node.clone();
+                let id = stream.id.clone();
+                stop.connect_clicked(move |_| node.stop_stream(&id));
+                row.add_suffix(&stop);
+            }
+            let widget: gtk::Widget = row.upcast();
+            self.streams_group.add(&widget);
+            rows.push(widget);
+        }
     }
 
     /// Show an error that happened in a UI-triggered action, auto-hiding it.
@@ -794,12 +852,60 @@ impl Ui {
         // The core notice check should not immediately hide a local error.
         let banner = self.banner.clone();
         let expected = message.to_string();
-        glib::timeout_add_seconds_local_once(6, move || {
+        glib::timeout_add_seconds_local_once(ui_config::ERROR_BANNER_TIMEOUT_SECS, move || {
             if banner.title().as_str() == expected {
                 banner.set_revealed(false);
             }
         });
     }
+}
+
+fn stream_title(stream: &StreamView) -> String {
+    match stream.kind {
+        StreamKind::Audio => "Audio cast".to_string(),
+        StreamKind::Video => "Screen cast".to_string(),
+    }
+}
+
+fn stream_subtitle(stream: &StreamView) -> String {
+    let peer = match stream.direction {
+        StreamDirection::Send => format!("To {}", stream.peer_name),
+        StreamDirection::Receive => format!("From {}", stream.peer_name),
+    };
+    let state = match stream.status {
+        StreamStatus::Pending => "Pending",
+        StreamStatus::Active => "Active",
+        StreamStatus::Ended => "Ended",
+        StreamStatus::Failed => "Failed",
+    };
+    let mut parts = vec![peer, state.to_string()];
+    match stream.kind {
+        StreamKind::Audio => {
+            let mut format = Vec::new();
+            if let Some(rate) = stream.sample_rate {
+                format.push(format!("{} kHz", rate / 1000));
+            }
+            if let Some(channels) = stream.channels {
+                format.push(if channels == 1 {
+                    "mono".to_string()
+                } else {
+                    format!("{channels} ch")
+                });
+            }
+            if !format.is_empty() {
+                parts.push(format.join(" · "));
+            }
+        }
+        StreamKind::Video => {
+            if let (Some(width), Some(height)) = (stream.width, stream.height) {
+                parts.push(format!("{width}×{height}"));
+            }
+        }
+    }
+    if let Some(error) = &stream.error {
+        parts.push(error.clone());
+    }
+    parts.join(" · ")
 }
 
 /// Format a paired device subtitle with optional presence status.
@@ -849,7 +955,7 @@ fn permission_toggle(
     rt: tokio::runtime::Handle,
     ui_tx: Sender<UiMessage>,
 ) -> gtk::Box {
-    let container = gtk::Box::new(Orientation::Horizontal, 6);
+    let container = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_INLINE);
     container.set_valign(Align::Center);
     container.set_tooltip_text(Some(tooltip));
     let label = gtk::Label::new(Some(label_text));
@@ -881,6 +987,7 @@ fn device_actions_menu(
     node: Arc<Node>,
     rt: tokio::runtime::Handle,
     ui_tx: Sender<UiMessage>,
+    media: Arc<MediaHub>,
 ) -> gtk::MenuButton {
     let button = gtk::MenuButton::new();
     button.set_icon_name("open-menu-symbolic");
@@ -888,11 +995,11 @@ fn device_actions_menu(
     button.set_tooltip_text(Some("Device actions"));
 
     let popover = gtk::Popover::new();
-    let menu = gtk::Box::new(Orientation::Vertical, 4);
-    menu.set_margin_top(6);
-    menu.set_margin_bottom(6);
-    menu.set_margin_start(6);
-    menu.set_margin_end(6);
+    let menu = gtk::Box::new(Orientation::Vertical, ui_config::SPACING_SMALL);
+    menu.set_margin_top(ui_config::MENU_MARGIN);
+    menu.set_margin_bottom(ui_config::MENU_MARGIN);
+    menu.set_margin_start(ui_config::MENU_MARGIN);
+    menu.set_margin_end(ui_config::MENU_MARGIN);
 
     let lock = gtk::Button::with_label("Lock device");
     lock.add_css_class("flat");
@@ -948,6 +1055,30 @@ fn device_actions_menu(
     }
     menu.append(&open_url);
 
+    let cast = gtk::Button::with_label("Cast audio…");
+    cast.add_css_class("flat");
+    {
+        let window = window.clone();
+        let node = node.clone();
+        let id = device_id.clone();
+        let rt = rt.clone();
+        let tx = ui_tx.clone();
+        let media = media.clone();
+        let popover = popover.clone();
+        cast.connect_clicked(move |_| {
+            popover.popdown();
+            cast_audio_dialog(
+                &window,
+                &id,
+                node.clone(),
+                rt.clone(),
+                tx.clone(),
+                media.clone(),
+            );
+        });
+    }
+    menu.append(&cast);
+
     let forget = gtk::Button::with_label("Forget device");
     forget.add_css_class("flat");
     forget.add_css_class("destructive-action");
@@ -978,19 +1109,19 @@ fn open_url_dialog(
     let dialog = gtk::Window::builder()
         .title("Open URL on device")
         .modal(true)
-        .default_width(360)
+        .default_width(ui_config::URL_DIALOG_WIDTH)
         .build();
     dialog.set_transient_for(Some(parent));
-    let content = gtk::Box::new(Orientation::Vertical, 12);
-    content.set_margin_top(18);
-    content.set_margin_bottom(18);
-    content.set_margin_start(18);
-    content.set_margin_end(18);
+    let content = gtk::Box::new(Orientation::Vertical, ui_config::SPACING);
+    content.set_margin_top(ui_config::CONTENT_MARGIN);
+    content.set_margin_bottom(ui_config::CONTENT_MARGIN);
+    content.set_margin_start(ui_config::CONTENT_MARGIN);
+    content.set_margin_end(ui_config::CONTENT_MARGIN);
     let entry = gtk::Entry::new();
     entry.set_placeholder_text(Some("https://example.com"));
     entry.set_activates_default(true);
     content.append(&entry);
-    let buttons = gtk::Box::new(Orientation::Horizontal, 8);
+    let buttons = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
     buttons.set_halign(Align::End);
     let cancel = gtk::Button::with_label("Cancel");
     let open = gtk::Button::with_label("Open");
@@ -1039,14 +1170,14 @@ fn lock_dialog(
     let dialog = gtk::Window::builder()
         .title("Lock device")
         .modal(true)
-        .default_width(340)
+        .default_width(ui_config::PIN_DIALOG_WIDTH)
         .build();
     dialog.set_transient_for(Some(parent));
-    let content = gtk::Box::new(Orientation::Vertical, 12);
-    content.set_margin_top(18);
-    content.set_margin_bottom(18);
-    content.set_margin_start(18);
-    content.set_margin_end(18);
+    let content = gtk::Box::new(Orientation::Vertical, ui_config::SPACING);
+    content.set_margin_top(ui_config::CONTENT_MARGIN);
+    content.set_margin_bottom(ui_config::CONTENT_MARGIN);
+    content.set_margin_start(ui_config::CONTENT_MARGIN);
+    content.set_margin_end(ui_config::CONTENT_MARGIN);
     let hint = gtk::Label::new(Some(
         "Enter the device PIN if one is set on the target device.",
     ));
@@ -1059,7 +1190,7 @@ fn lock_dialog(
     entry.set_input_purpose(gtk::InputPurpose::Digits);
     entry.set_activates_default(true);
     content.append(&entry);
-    let buttons = gtk::Box::new(Orientation::Horizontal, 8);
+    let buttons = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
     buttons.set_halign(Align::End);
     let cancel = gtk::Button::with_label("Cancel");
     let confirm = gtk::Button::with_label("Lock");
@@ -1095,6 +1226,154 @@ fn lock_dialog(
     entry.grab_focus();
 }
 
+/// Refresh the monitor-source dropdown model and keep its index-to-name map
+/// in sync with the displayed labels.
+fn populate_source_dropdown(
+    combo: &gtk::DropDown,
+    model: &gtk::StringList,
+    source_names: &Rc<RefCell<Vec<String>>>,
+    media: &MediaHub,
+    start: &gtk::Button,
+) {
+    let sources = media.sources();
+    let labels: Vec<&str> = if sources.is_empty() {
+        vec!["No PulseAudio monitor sources found"]
+    } else {
+        sources.iter().map(|source| source.label.as_str()).collect()
+    };
+    model.splice(0, model.n_items(), &labels);
+    *source_names.borrow_mut() = sources.into_iter().map(|source| source.name).collect();
+    let has_sources = !source_names.borrow().is_empty();
+    combo.set_selected(0);
+    combo.set_sensitive(has_sources);
+    start.set_sensitive(has_sources);
+}
+
+/// Choose a PulseAudio monitor source and start an outgoing audio cast.
+fn cast_audio_dialog(
+    parent: &adw::ApplicationWindow,
+    device_id: &str,
+    node: Arc<Node>,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+    media: Arc<MediaHub>,
+) {
+    let dialog = gtk::Window::builder()
+        .title("Cast audio")
+        .modal(true)
+        .default_width(ui_config::URL_DIALOG_WIDTH)
+        .build();
+    dialog.set_transient_for(Some(parent));
+    let content = gtk::Box::new(Orientation::Vertical, ui_config::SPACING);
+    content.set_margin_top(ui_config::CONTENT_MARGIN);
+    content.set_margin_bottom(ui_config::CONTENT_MARGIN);
+    content.set_margin_start(ui_config::CONTENT_MARGIN);
+    content.set_margin_end(ui_config::CONTENT_MARGIN);
+
+    let hint = gtk::Label::new(Some(
+        "Pick the output monitor to capture. The other device receives this audio only after accepting.",
+    ));
+    hint.set_wrap(true);
+    hint.set_halign(Align::Start);
+    hint.add_css_class("dim-label");
+    hint.add_css_class("caption");
+    content.append(&hint);
+
+    let model = gtk::StringList::new(&[]);
+    let combo = gtk::DropDown::new(Some(model.clone()), None::<gtk::Expression>);
+    let start = gtk::Button::with_label("Start casting");
+    let refresh = gtk::Button::with_label("Refresh sources");
+    let source_names: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    populate_source_dropdown(
+        &combo,
+        &model,
+        &source_names,
+        &media,
+        &start,
+    );
+    content.append(&combo);
+
+    let source_row = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
+    source_row.append(&refresh);
+    content.append(&source_row);
+
+    let buttons = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
+    buttons.set_halign(Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let begin = gtk::Button::with_label("Start");
+    begin.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&begin);
+    content.append(&buttons);
+    dialog.set_child(Some(&content));
+
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| dialog.close());
+    }
+    {
+        let media = media.clone();
+        let combo = combo.clone();
+        let model = model.clone();
+        let source_names = source_names.clone();
+        let start = start.clone();
+        refresh.connect_clicked(move |_| {
+            let generation = media.sources_generation();
+            media.refresh_sources();
+            let media_poll = media.clone();
+            let combo = combo.clone();
+            let model = model.clone();
+            let source_names = source_names.clone();
+            let start = start.clone();
+            glib::timeout_add_local(
+                std::time::Duration::from_millis(ui_config::SOURCE_REFRESH_POLL_MS),
+                move || {
+                    if media_poll.sources_generation() == generation {
+                        return glib::ControlFlow::Continue;
+                    }
+                    populate_source_dropdown(&combo, &model, &source_names, &media_poll, &start);
+                    glib::ControlFlow::Break
+                },
+            );
+        });
+    }
+    {
+        let dialog = dialog.clone();
+        let combo = combo.clone();
+        let source_names = source_names.clone();
+        let id = device_id.to_string();
+        let target = id.clone();
+        begin.connect_clicked(move |_| {
+            let selected = combo.selected() as usize;
+            let Some(source) = source_names.borrow().get(selected).cloned() else {
+                return;
+            };
+            dialog.close();
+            let node = node.clone();
+            let media = media.clone();
+            let tx = ui_tx.clone();
+            let id = target.clone();
+            rt.spawn(async move {
+                match node
+                    .start_stream(&id, StreamKind::Audio, None, None, None, None)
+                    .await
+                {
+                    Ok(stream_id) => media.arm_audio_capture(
+                        &stream_id,
+                        &source,
+                        stream_config::DEFAULT_AUDIO_CHANNELS,
+                    ),
+                    Err(error) => {
+                        let _ = tx.send(UiMessage::Error(error.to_string())).await;
+                    }
+                }
+            });
+        });
+    }
+    dialog.present();
+}
+
 /// Local hub settings: lock confirmation/PIN and sender-side app filter.
 fn settings_dialog(
     parent: &adw::ApplicationWindow,
@@ -1106,15 +1385,15 @@ fn settings_dialog(
     let dialog = gtk::Window::builder()
         .title("Hub settings")
         .modal(true)
-        .default_width(400)
-        .default_height(460)
+        .default_width(ui_config::SETTINGS_DIALOG_WIDTH)
+        .default_height(ui_config::SETTINGS_DIALOG_HEIGHT)
         .build();
     dialog.set_transient_for(Some(parent));
-    let content = gtk::Box::new(Orientation::Vertical, 12);
-    content.set_margin_top(18);
-    content.set_margin_bottom(18);
-    content.set_margin_start(18);
-    content.set_margin_end(18);
+    let content = gtk::Box::new(Orientation::Vertical, ui_config::SPACING);
+    content.set_margin_top(ui_config::CONTENT_MARGIN);
+    content.set_margin_bottom(ui_config::CONTENT_MARGIN);
+    content.set_margin_start(ui_config::CONTENT_MARGIN);
+    content.set_margin_end(ui_config::CONTENT_MARGIN);
 
     let lock_title = gtk::Label::new(Some("Remote lock policy for this device"));
     lock_title.set_halign(Align::Start);
@@ -1151,7 +1430,7 @@ fn settings_dialog(
     pin_hint.add_css_class("caption");
     content.append(&pin_hint);
 
-    let pin_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let pin_row = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
     let pin_entry = gtk::Entry::new();
     pin_entry.set_placeholder_text(Some("Lock PIN"));
     pin_entry.set_hexpand(true);
@@ -1215,7 +1494,7 @@ fn settings_dialog(
     blocked_label.add_css_class("caption");
     content.append(&blocked_label);
 
-    let app_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let app_row = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
     let app_entry = gtk::Entry::new();
     app_entry.set_placeholder_text(Some("App package / id"));
     app_entry.set_hexpand(true);
@@ -1266,10 +1545,10 @@ fn settings_dialog(
 
 /// Column for a pairing subpage: centred, fixed comfortable width.
 fn page_column() -> gtk::Box {
-    let column = gtk::Box::new(Orientation::Vertical, 16);
+    let column = gtk::Box::new(Orientation::Vertical, ui_config::SPACING_XLARGE);
     column.set_valign(Align::Center);
     column.set_halign(Align::Center);
-    column.set_width_request(360);
+    column.set_width_request(ui_config::PAGE_WIDTH);
     column
 }
 
@@ -1278,10 +1557,10 @@ fn page_outer(column: &gtk::Box) -> gtk::Box {
     let outer = gtk::Box::new(Orientation::Vertical, 0);
     outer.set_vexpand(true);
     outer.set_valign(Align::Fill);
-    outer.set_margin_top(24);
-    outer.set_margin_bottom(24);
-    outer.set_margin_start(24);
-    outer.set_margin_end(24);
+    outer.set_margin_top(ui_config::PAGE_MARGIN);
+    outer.set_margin_bottom(ui_config::PAGE_MARGIN);
+    outer.set_margin_start(ui_config::PAGE_MARGIN);
+    outer.set_margin_end(ui_config::PAGE_MARGIN);
     outer.append(column);
     outer
 }
@@ -1292,21 +1571,27 @@ fn install_css() {
         return;
     };
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(
+    provider.load_from_string(&format!(
         r#"
-        .pair-code {
+        .pair-code {{
             font-family: monospace;
-            font-size: 42px;
-            font-weight: 800;
-            letter-spacing: 10px;
-            padding-left: 10px;
-        }
-        .find-alert {
-            background-color: #1b1b1f;
-            color: #ffffff;
-        }
+            font-size: {font_size}px;
+            font-weight: {font_weight};
+            letter-spacing: {letter_spacing}px;
+            padding-left: {padding_left}px;
+        }}
+        .find-alert {{
+            background-color: {background};
+            color: {foreground};
+        }}
         "#,
-    );
+        font_size = ui_config::PAIR_CODE_FONT_PX,
+        font_weight = ui_config::PAIR_CODE_FONT_WEIGHT,
+        letter_spacing = ui_config::PAIR_CODE_LETTER_SPACING_PX,
+        padding_left = ui_config::PAIR_CODE_PADDING_LEFT_PX,
+        background = ui_config::FIND_ALERT_BACKGROUND,
+        foreground = ui_config::FIND_ALERT_FOREGROUND,
+    ));
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,

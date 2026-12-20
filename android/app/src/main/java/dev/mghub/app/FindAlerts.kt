@@ -101,8 +101,7 @@ object FindAlerts {
                 app.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             }
             if (deviceVibrator != null && app.checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED) {
-                val pattern = longArrayOf(0, 800, 400, 800)
-                deviceVibrator.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                deviceVibrator.vibrate(VibrationEffect.createWaveform(AppConfig.FIND_VIBRATION_PATTERN, 0))
                 vibrator = deviceVibrator
             }
         }
