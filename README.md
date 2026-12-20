@@ -147,3 +147,9 @@ round-trips including permission and cleanup behavior.
 M0–M5 are implemented for Linux and Android. The remaining **M6** work from
 `docs/plan.md` is iOS parity plus release packaging (AppImage/Flatpak with
 sandbox notes, APK/release builds, and an iOS UniFFI xcframework).
+
+## License
+
+MIT — see [LICENSE](LICENSE). You may use, modify and redistribute this project
+for any purpose, provided the copyright notice and credit are preserved.
+
