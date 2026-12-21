@@ -35,7 +35,7 @@ use crate::wifi_trust::{self, TrustAnswer, WifiInfo, WifiTrustStatus};
 /// Messages delivered to the GTK main loop.
 pub enum UiMessage {
     /// Fresh node state snapshot.
-    State(NodeState),
+    State(Box<NodeState>),
     /// An action failed before the core could publish a notice.
     Error(String),
     /// A transient local confirmation or warning.
@@ -445,7 +445,7 @@ pub fn build(
             let mut rx = node.subscribe();
             loop {
                 let snapshot = rx.borrow_and_update().clone();
-                if tx.send(UiMessage::State(snapshot)).await.is_err() {
+                if tx.send(UiMessage::State(Box::new(snapshot))).await.is_err() {
                     break;
                 }
                 if rx.changed().await.is_err() {
