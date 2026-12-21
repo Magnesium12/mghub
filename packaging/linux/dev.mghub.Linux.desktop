@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=mghub
+GenericName=Device Hub
+Comment=Share files, clipboard, notifications and media across your local devices
+Exec=/usr/local/bin/mghub
+Icon=dev.mghub.Linux
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=lan;share;clipboard;files;pairing;devices;
+StartupNotify=true
+StartupWMClass=mghub

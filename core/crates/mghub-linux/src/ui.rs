@@ -60,6 +60,7 @@ pub fn build(
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
+        .icon_name("dev.mghub.Linux")
         .default_width(ui_config::WINDOW_WIDTH)
         .default_height(ui_config::WINDOW_HEIGHT)
         .build();

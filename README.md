@@ -47,6 +47,23 @@ Requirements (Arch package names): `rust`, `gtk4`, `libadwaita`, `libpulse`,
 `alsa-lib`, `pkg-config`. Audio capture works with PulseAudio and PipeWire's
 Pulse compatibility layer; playback uses CPAL through the default output device.
 
+### Install as a desktop app
+
+Install mghub, its firewall helper, polkit policy, icon and application-menu
+entry in one step (uses `sudo` for system paths):
+
+```sh
+./packaging/linux/install.sh
+```
+
+Then launch **mghub** from your desktop application menu, or run `mghub` from a
+terminal. App data lives in `~/.local/share/mghub`. Re-run the script after
+pulling updates. To remove the installed files, run
+`./packaging/linux/install.sh --uninstall` (your app data and firewall settings
+are left untouched).
+
+### Run from source
+
 ```sh
 cd core
 cargo run -p mghub-linux -- --dir /tmp/mghub-a --name "My Laptop"
@@ -71,7 +88,8 @@ You can change the answer later in **Settings → Wi-Fi trust**; changing it
 undoes mghub's previous zone/rules first. The app itself never runs as root.
 Privileged changes go through the minimal polkit helper
 `mghub-firewall-helper`, which accepts only fixed operations and a validated
-NetworkManager connection UUID. Install it and the polkit policy with:
+NetworkManager connection UUID. The desktop installer above installs the helper
+and polkit policy automatically; to install them manually:
 
 ```sh
 cd core
