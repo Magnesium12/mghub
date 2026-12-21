@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -29,6 +30,7 @@ use crate::qr_view::QrView;
 use crate::streams::MediaHub;
 use crate::transfer_actions;
 use crate::transfer_ui;
+use crate::wifi_trust::{self, TrustAnswer, WifiInfo, WifiTrustStatus};
 
 /// Messages delivered to the GTK main loop.
 pub enum UiMessage {
@@ -36,6 +38,12 @@ pub enum UiMessage {
     State(NodeState),
     /// An action failed before the core could publish a notice.
     Error(String),
+    /// A transient local confirmation or warning.
+    Banner(String),
+    /// Current Wi-Fi trust/firewall status.
+    WifiTrust(WifiTrustStatus),
+    /// Re-check the current Wi-Fi trust status.
+    RefreshWifi,
 }
 
 /// Build the main window and start forwarding node state into it.
@@ -46,6 +54,7 @@ pub fn build(
     media: Arc<MediaHub>,
     ui_tx: Sender<UiMessage>,
     ui_rx: Receiver<UiMessage>,
+    data_dir: PathBuf,
 ) -> Rc<Ui> {
     install_css();
 
@@ -87,6 +96,13 @@ pub fn build(
     devices_box.set_margin_bottom(ui_config::CONTENT_MARGIN);
     devices_box.set_margin_start(ui_config::CONTENT_MARGIN);
     devices_box.set_margin_end(ui_config::CONTENT_MARGIN);
+
+    let wifi_warning = gtk::Label::new(None);
+    wifi_warning.set_wrap(true);
+    wifi_warning.set_halign(Align::Start);
+    wifi_warning.add_css_class("warning");
+    wifi_warning.set_visible(false);
+    devices_box.append(&wifi_warning);
 
     let paired_empty = gtk::Label::new(Some(
         "No paired devices yet. Use “Pair device” to connect one on your network.",
@@ -292,17 +308,22 @@ pub fn build(
     toolbar.set_content(Some(&root_stack));
     window.set_content(Some(&toolbar));
 
+    let wifi_status = Rc::new(RefCell::new(None::<WifiTrustStatus>));
     let ui = Rc::new(Ui {
         node: node.clone(),
         rt: rt.clone(),
         media: media.clone(),
         ui_tx: ui_tx.clone(),
+        data_dir: data_dir.clone(),
         window,
         root_stack,
         header_title,
         back_btn,
         pair_btn,
         banner,
+        wifi_warning,
+        wifi_status: wifi_status.clone(),
+        shown_wifi_prompt: RefCell::new(None),
         self_label,
         paired_group,
         paired_empty,
@@ -344,8 +365,17 @@ pub fn build(
         let node = node.clone();
         let rt = rt.clone();
         let tx = ui_tx.clone();
+        let dir = data_dir.clone();
+        let wifi_status = wifi_status.clone();
         settings_btn.connect_clicked(move |_| {
-            settings_dialog(&window, node.clone(), rt.clone(), tx.clone());
+            settings_dialog(
+                &window,
+                node.clone(),
+                rt.clone(),
+                tx.clone(),
+                dir.clone(),
+                wifi_status.clone(),
+            );
         });
     }
     {
@@ -424,6 +454,25 @@ pub fn build(
         });
     }
 
+    // ----- Wi-Fi trust watcher: NetworkManager/firewalld -> GTK main loop ---
+    {
+        let dir = data_dir.clone();
+        let tx = ui_tx.clone();
+        rt.spawn(async move {
+            loop {
+                let dir = dir.clone();
+                if let Ok(status) =
+                    tokio::task::spawn_blocking(move || wifi_trust::snapshot(&dir)).await
+                {
+                    if tx.send(UiMessage::WifiTrust(status)).await.is_err() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        });
+    }
+
     // Deliver messages to the UI on the main loop.
     {
         let ui = ui.clone();
@@ -432,6 +481,12 @@ pub fn build(
                 match msg {
                     UiMessage::State(state) => ui.update_state(&state),
                     UiMessage::Error(message) => ui.show_transient_error(&message),
+                    UiMessage::Banner(message) => ui.show_transient_banner(&message),
+                    UiMessage::WifiTrust(status) => {
+                        *ui.wifi_status.borrow_mut() = Some(status.clone());
+                        ui.handle_wifi_trust(&status);
+                    }
+                    UiMessage::RefreshWifi => ui.refresh_wifi(),
                 }
             }
         });
@@ -447,12 +502,16 @@ pub struct Ui {
     rt: tokio::runtime::Handle,
     media: Arc<MediaHub>,
     ui_tx: Sender<UiMessage>,
+    data_dir: PathBuf,
     window: adw::ApplicationWindow,
     root_stack: gtk::Stack,
     header_title: gtk::Label,
     back_btn: gtk::Button,
     pair_btn: gtk::Button,
     banner: adw::Banner,
+    wifi_warning: gtk::Label,
+    wifi_status: Rc<RefCell<Option<WifiTrustStatus>>>,
+    shown_wifi_prompt: RefCell<Option<(String, String)>>,
     self_label: gtk::Label,
     paired_group: adw::PreferencesGroup,
     paired_empty: gtk::Label,
@@ -554,6 +613,69 @@ impl Ui {
                 let _ = tx.send(UiMessage::Error(e.to_string())).await;
             }
         });
+    }
+
+    /// Re-read NetworkManager/firewalld state in the background.
+    fn refresh_wifi(&self) {
+        let dir = self.data_dir.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(status) =
+                tokio::task::spawn_blocking(move || wifi_trust::snapshot(&dir)).await
+            {
+                let _ = tx.send(UiMessage::WifiTrust(status)).await;
+            }
+        });
+    }
+
+    fn handle_wifi_trust(&self, status: &WifiTrustStatus) {
+        let warning = match (&status.wifi, status.answer, status.deps.ready()) {
+            (Some(wifi), Some(TrustAnswer::No), _) => Some(format!(
+                "Wi-Fi “{}” is marked untrusted. Phones may not be able to connect — \
+                 change this in Settings.",
+                wifi.ssid
+            )),
+            (Some(wifi), _, false) => Some(format!(
+                "Wi-Fi firewall setup needs attention on “{}” — see Settings for manual \
+                 instructions.",
+                wifi.ssid
+            )),
+            _ => None,
+        };
+        match warning {
+            Some(text) => {
+                self.wifi_warning.set_text(&text);
+                self.wifi_warning.set_visible(true);
+            }
+            None => self.wifi_warning.set_visible(false),
+        }
+
+        let Some(wifi) = &status.wifi else {
+            return;
+        };
+        if status.answer.is_some() {
+            return;
+        }
+        let key = (wifi.uuid.clone(), wifi.ssid.clone());
+        if self.shown_wifi_prompt.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        *self.shown_wifi_prompt.borrow_mut() = Some(key);
+        if status.deps.ready() {
+            show_wifi_trust_prompt(
+                &self.window,
+                wifi.clone(),
+                self.data_dir.clone(),
+                self.rt.clone(),
+                self.ui_tx.clone(),
+            );
+        } else {
+            show_info_dialog(
+                &self.window,
+                "Wi-Fi trust needs manual setup",
+                &status.manual_instructions,
+            );
+        }
     }
 
     // ----- state rendering -------------------------------------------------
@@ -846,10 +968,14 @@ impl Ui {
 
     /// Show an error that happened in a UI-triggered action, auto-hiding it.
     fn show_transient_error(&self, message: &str) {
+        self.show_transient_banner(message);
+    }
+
+    fn show_transient_banner(&self, message: &str) {
         self.banner.set_title(message);
         self.banner.set_revealed(true);
         self.is_core_banner.set(false);
-        // The core notice check should not immediately hide a local error.
+        // The core notice check should not immediately hide a local banner.
         let banner = self.banner.clone();
         let expected = message.to_string();
         glib::timeout_add_seconds_local_once(ui_config::ERROR_BANNER_TIMEOUT_SECS, move || {
@@ -1374,12 +1500,238 @@ fn cast_audio_dialog(
     dialog.present();
 }
 
+/// Ask whether the current Wi-Fi is trusted and apply the chosen answer.
+fn show_wifi_trust_prompt(
+    parent: &adw::ApplicationWindow,
+    wifi: WifiInfo,
+    data_dir: PathBuf,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+) {
+    let dialog = gtk::Window::builder()
+        .title("Wi-Fi trust")
+        .modal(true)
+        .default_width(ui_config::SETTINGS_DIALOG_WIDTH)
+        .build();
+    dialog.set_transient_for(Some(parent));
+    let content = gtk::Box::new(Orientation::Vertical, ui_config::SPACING);
+    content.set_margin_top(ui_config::CONTENT_MARGIN);
+    content.set_margin_bottom(ui_config::CONTENT_MARGIN);
+    content.set_margin_start(ui_config::CONTENT_MARGIN);
+    content.set_margin_end(ui_config::CONTENT_MARGIN);
+
+    let title = gtk::Label::new(Some("Do you trust this network?"));
+    title.add_css_class("title-2");
+    title.set_halign(Align::Start);
+    title.set_wrap(true);
+    content.append(&title);
+
+    let body_text = format!(
+        "Connected to Wi-Fi “{}”.\n\n\
+         Allow other mghub devices on this network to reach this laptop?\n\n\
+         • Yes: create or use the mghub_home firewall zone, preserving the current zone's \
+         allowed services and ports.\n\
+         • A little: add temporary firewall rules for 1 hour, then remove them.\n\
+         • No: leave the firewall unchanged; phones may not be able to connect.\n\n\
+         Pairing and end-to-end encryption are unchanged either way.",
+        wifi.ssid
+    );
+    let body = gtk::Label::new(Some(&body_text));
+    body.set_wrap(true);
+    body.set_halign(Align::Start);
+    body.set_xalign(0.0);
+    content.append(&body);
+
+    let buttons = gtk::Box::new(Orientation::Vertical, ui_config::SPACING_ROW);
+    for answer in [TrustAnswer::Yes, TrustAnswer::Little, TrustAnswer::No] {
+        let button = gtk::Button::with_label(answer.label());
+        if answer == TrustAnswer::Yes {
+            button.add_css_class("suggested-action");
+        }
+        let dialog = dialog.clone();
+        let wifi = wifi.clone();
+        let data_dir = data_dir.clone();
+        let rt = rt.clone();
+        let tx = ui_tx.clone();
+        button.connect_clicked(move |_| {
+            dialog.close();
+            spawn_apply_wifi_answer(data_dir.clone(), wifi.clone(), answer, rt.clone(), tx.clone());
+        });
+        buttons.append(&button);
+    }
+    content.append(&buttons);
+    dialog.set_child(Some(&content));
+    dialog.present();
+}
+
+fn spawn_apply_wifi_answer(
+    data_dir: PathBuf,
+    wifi: WifiInfo,
+    answer: TrustAnswer,
+    rt: tokio::runtime::Handle,
+    ui_tx: Sender<UiMessage>,
+) {
+    rt.spawn(async move {
+        let wifi = wifi.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            wifi_trust::apply_answer(&data_dir, &wifi, answer)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("Wi-Fi trust task failed: {e}")));
+        match result {
+            Ok(message) => {
+                let _ = ui_tx.send(UiMessage::Banner(message)).await;
+            }
+            Err(error) => {
+                let _ = ui_tx.send(UiMessage::Error(error)).await;
+            }
+        }
+        let _ = ui_tx.send(UiMessage::RefreshWifi).await;
+    });
+}
+
+/// Show manual firewall instructions when automatic setup is unavailable.
+fn show_info_dialog(parent: &adw::ApplicationWindow, title_text: &str, body_text: &str) {
+    let dialog = gtk::Window::builder()
+        .title(title_text)
+        .modal(true)
+        .default_width(ui_config::SETTINGS_DIALOG_WIDTH)
+        .default_height(ui_config::SETTINGS_DIALOG_HEIGHT)
+        .build();
+    dialog.set_transient_for(Some(parent));
+    let content = gtk::Box::new(Orientation::Vertical, ui_config::SPACING);
+    content.set_margin_top(ui_config::CONTENT_MARGIN);
+    content.set_margin_bottom(ui_config::CONTENT_MARGIN);
+    content.set_margin_start(ui_config::CONTENT_MARGIN);
+    content.set_margin_end(ui_config::CONTENT_MARGIN);
+
+    let title = gtk::Label::new(Some(title_text));
+    title.add_css_class("title-2");
+    title.set_halign(Align::Start);
+    title.set_wrap(true);
+    content.append(&title);
+
+    let body = gtk::Label::new(Some(body_text));
+    body.set_wrap(true);
+    body.set_selectable(true);
+    body.set_halign(Align::Start);
+    body.set_xalign(0.0);
+    content.append(&body);
+
+    let close = gtk::Button::with_label("Close");
+    close.set_halign(Align::End);
+    {
+        let dialog = dialog.clone();
+        close.connect_clicked(move |_| dialog.close());
+    }
+    content.append(&close);
+
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&content));
+    dialog.set_child(Some(&scroll));
+    dialog.present();
+}
+
+/// Rebuild the Wi-Fi trust portion of the Settings dialog.
+fn populate_wifi_trust_section(
+    container: &gtk::Box,
+    current_wifi: Option<&WifiTrustStatus>,
+    data_dir: &PathBuf,
+    rt: &tokio::runtime::Handle,
+    ui_tx: &Sender<UiMessage>,
+) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    let Some(status) = current_wifi else {
+        let label = gtk::Label::new(Some("Checking the current Wi-Fi network…"));
+        label.set_wrap(true);
+        label.set_halign(Align::Start);
+        label.add_css_class("dim-label");
+        container.append(&label);
+        return;
+    };
+    let mut summary = if let Some(wifi) = &status.wifi {
+        format!(
+            "Network: {} (zone {})\nCurrent answer: {}",
+            wifi.ssid,
+            wifi.zone.as_deref().unwrap_or("default"),
+            status
+                .answer
+                .map(TrustAnswer::short_label)
+                .unwrap_or("not answered")
+        )
+    } else if let Some(error) = &status.error {
+        format!("Could not read the current Wi-Fi connection: {error}")
+    } else {
+        "Not connected to Wi-Fi.".to_string()
+    };
+    if !status.deps.ready() {
+        let missing = status.deps.missing();
+        if !missing.is_empty() {
+            summary.push_str(&format!("\nUnavailable: {}", missing.join(", ")));
+        }
+    }
+    let summary_label = gtk::Label::new(Some(&summary));
+    summary_label.set_wrap(true);
+    summary_label.set_halign(Align::Start);
+    summary_label.set_xalign(0.0);
+    summary_label.add_css_class("dim-label");
+    summary_label.add_css_class("caption");
+    container.append(&summary_label);
+
+    if let Some(wifi) = status.wifi.clone() {
+        let row = gtk::Box::new(Orientation::Horizontal, ui_config::SPACING_ROW);
+        for answer in [TrustAnswer::Yes, TrustAnswer::Little, TrustAnswer::No] {
+            let button = gtk::Button::with_label(answer.short_label());
+            button.set_sensitive(status.deps.ready());
+            if status.answer == Some(answer) {
+                button.add_css_class("suggested-action");
+            }
+            let dir = data_dir.clone();
+            let wifi = wifi.clone();
+            let rt_handle = rt.clone();
+            let tx = ui_tx.clone();
+            button.connect_clicked(move |_| {
+                spawn_apply_wifi_answer(
+                    dir.clone(),
+                    wifi.clone(),
+                    answer,
+                    rt_handle.clone(),
+                    tx.clone(),
+                );
+            });
+            row.append(&button);
+        }
+        container.append(&row);
+    }
+
+    if !status.deps.ready() {
+        let manual_title = gtk::Label::new(Some("Manual setup"));
+        manual_title.set_halign(Align::Start);
+        manual_title.add_css_class("heading");
+        container.append(&manual_title);
+        let manual = gtk::Label::new(Some(&status.manual_instructions));
+        manual.set_wrap(true);
+        manual.set_selectable(true);
+        manual.set_halign(Align::Start);
+        manual.set_xalign(0.0);
+        manual.add_css_class("dim-label");
+        manual.add_css_class("caption");
+        container.append(&manual);
+    }
+}
+
 /// Local hub settings: lock confirmation/PIN and sender-side app filter.
 fn settings_dialog(
     parent: &adw::ApplicationWindow,
     node: Arc<Node>,
     rt: tokio::runtime::Handle,
     ui_tx: Sender<UiMessage>,
+    data_dir: PathBuf,
+    wifi_status: Rc<RefCell<Option<WifiTrustStatus>>>,
 ) {
     let state = node.state();
     let dialog = gtk::Window::builder()
@@ -1521,6 +1873,50 @@ fn settings_dialog(
                     let _ = tx.send(UiMessage::Error(error.to_string())).await;
                 }
             });
+        });
+    }
+
+    let wifi_sep = gtk::Separator::new(Orientation::Horizontal);
+    content.append(&wifi_sep);
+
+    let wifi_title = gtk::Label::new(Some("Wi-Fi trust"));
+    wifi_title.set_halign(Align::Start);
+    wifi_title.add_css_class("heading");
+    content.append(&wifi_title);
+
+    let wifi_section = gtk::Box::new(Orientation::Vertical, ui_config::SPACING_ROW);
+    content.append(&wifi_section);
+    let last_wifi_status: Rc<RefCell<Option<WifiTrustStatus>>> = Rc::new(RefCell::new(None));
+    populate_wifi_trust_section(
+        &wifi_section,
+        wifi_status.borrow().as_ref(),
+        &data_dir,
+        &rt,
+        &ui_tx,
+    );
+    {
+        let wifi_section = wifi_section.clone();
+        let wifi_status = wifi_status.clone();
+        let last_wifi_status = last_wifi_status.clone();
+        let data_dir = data_dir.clone();
+        let rt = rt.clone();
+        let ui_tx = ui_tx.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            if wifi_section.parent().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let current = wifi_status.borrow().clone();
+            if *last_wifi_status.borrow() != current {
+                populate_wifi_trust_section(
+                    &wifi_section,
+                    current.as_ref(),
+                    &data_dir,
+                    &rt,
+                    &ui_tx,
+                );
+                *last_wifi_status.borrow_mut() = current;
+            }
+            glib::ControlFlow::Continue
         });
     }
 

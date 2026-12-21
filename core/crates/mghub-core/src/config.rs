@@ -33,6 +33,11 @@ pub mod engine {
     pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
     /// Backoff after an `accept()` error (for example file descriptor exhaustion).
     pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
+    /// Preferred inbound TCP port range (inclusive start, count). Using a small
+    /// stable range lets firewall rules stay narrow; falls back to an ephemeral
+    /// port when every preferred port is already in use.
+    pub const LISTEN_PORT_START: u16 = 45870;
+    pub const LISTEN_PORT_COUNT: u16 = 10;
     /// Number of worker threads for the desktop/Android node runtime wrappers.
     pub const RUNTIME_WORKER_THREADS: usize = 2;
 }

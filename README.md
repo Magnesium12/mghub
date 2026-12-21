@@ -55,6 +55,47 @@ cargo run -p mghub-linux -- --dir /tmp/mghub-a --name "My Laptop"
 Options: `--dir PATH` (data directory, default `~/.local/share/mghub`),
 `--name NAME`, `--no-mdns`, `--help`.
 
+mghub listens on the first free TCP port in `45870–45879` (falling back to an
+ephemeral port if all of them are busy). On Wi-Fi, the Linux app asks whether
+you trust the current network:
+
+- **Yes — trusted home network** creates/uses firewalld zone `mghub_home` with
+  TCP `45870–45879`, `mdns`, `dhcpv6-client`, and the current zone's existing
+  allowed rules, then assigns the NetworkManager connection to that zone.
+- **A little — allow for 1 hour** adds runtime-only TCP `45870–45879` and
+  `mdns` rules to the current zone with a 1-hour timeout.
+- **No — don't change anything** leaves the firewall unchanged and warns that
+  phones may not be able to connect.
+
+You can change the answer later in **Settings → Wi-Fi trust**; changing it
+undoes mghub's previous zone/rules first. The app itself never runs as root.
+Privileged changes go through the minimal polkit helper
+`mghub-firewall-helper`, which accepts only fixed operations and a validated
+NetworkManager connection UUID. Install it and the polkit policy with:
+
+```sh
+cd core
+cargo build --release -p mghub-firewall-helper
+sudo install -Dm755 target/release/mghub-firewall-helper \
+  /usr/lib/mghub/mghub-firewall-helper
+sudo install -Dm644 ../packaging/linux/dev.mghub.Linux.policy \
+  /usr/share/polkit-1/actions/dev.mghub.Linux.policy
+```
+
+If `firewalld` or NetworkManager is missing, the app shows manual instructions
+instead. Without automatic setup, allow the port range and mDNS so phones on
+the LAN can reach the app:
+
+```sh
+sudo firewall-cmd --permanent --zone=public --add-port=45870-45879/tcp
+sudo firewall-cmd --permanent --zone=public --add-service=mdns
+sudo firewall-cmd --reload
+```
+
+With ufw, allow `45870:45879/tcp` and `5353/udp` from your local subnet.
+Without an exception, pairing joins fail with `Could not connect to …: No route
+to host` and automatic discovery/reconnect cannot work.
+
 The window lists paired and nearby devices and offers a pairing screen, device
 permissions, file transfers, settings and a **Cast audio…** action. Casting asks
 you to pick a PulseAudio/PipeWire monitor source; capture begins only after the

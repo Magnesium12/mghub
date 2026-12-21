@@ -18,6 +18,7 @@ mod transfer_actions;
 mod transfer_ui;
 mod ui;
 mod urls;
+mod wifi_trust;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -131,6 +132,7 @@ fn main() -> glib::ExitCode {
                 media.clone(),
                 ui_tx.clone(),
                 ui_rx.clone(),
+                args.dir.clone(),
             );
         });
     }

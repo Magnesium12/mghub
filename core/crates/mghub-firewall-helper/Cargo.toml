@@ -1,0 +1,14 @@
+[package]
+name = "mghub-firewall-helper"
+description = "Minimal polkit helper for mghub Linux Wi-Fi firewall trust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mghub-firewall-helper"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

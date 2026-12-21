@@ -175,6 +175,40 @@ async fn qr_payload_pairing_verifies_pin_and_auto_confirms_joiner() {
 }
 
 #[tokio::test]
+async fn failed_qr_dial_surfaces_notice() {
+    let dir = temp_dir("dial-fail");
+    let joiner = start_node(&dir, "Joiner").await;
+    let mut joiner_rx = joiner.subscribe();
+
+    // Grab a free loopback port and close it so the dial is refused.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let payload = mghub_core::pairing::PairingPayload {
+        device_id: "a".repeat(32),
+        pin: mghub_core::util::b64_encode(&[7u8; 32]),
+        nonce: mghub_core::pairing::new_nonce(),
+        host: Some("127.0.0.1".into()),
+        port,
+        name: "Host".into(),
+    };
+    joiner.pair_with_payload(&payload.to_uri()).await.unwrap();
+
+    let state = wait_until(&mut joiner_rx, "dial failure notice", |s| {
+        s.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Could not connect"))
+    })
+    .await;
+    let notice = state.notice.unwrap();
+    assert!(notice.contains(&port.to_string()), "notice was: {notice}");
+
+    joiner.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn sends_file_between_paired_nodes() {
     let dir_a = temp_dir("file-a");
     let dir_b = temp_dir("file-b");

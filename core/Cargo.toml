@@ -5,6 +5,7 @@ members = [
     "crates/mghub-cli",
     "crates/mghub-ffi",
     "crates/mghub-linux",
+    "crates/mghub-firewall-helper",
 ]
 
 [workspace.package]

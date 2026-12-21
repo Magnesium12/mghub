@@ -1537,6 +1537,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mghub-firewall-helper"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mghub-linux"
 version = "0.1.0"
 dependencies = [
@@ -1549,6 +1557,8 @@ dependencies = [
  "libpulse-binding",
  "libpulse-simple-binding",
  "mghub-core",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

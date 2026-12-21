@@ -153,6 +153,9 @@ enum EngineEvent {
     },
     DialFailed {
         device_id: Option<String>,
+        /// True when this dial was part of a pairing attempt, so the UI can
+        /// surface the failure instead of silently returning to the chooser.
+        pairing: bool,
         addr: SocketAddr,
         error: String,
     },
@@ -392,7 +395,7 @@ impl Node {
         let acceptor = TlsAcceptor::from(Arc::new(identity.server_config()?));
         let client_config = Arc::new(identity.client_config()?);
 
-        let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
+        let listener = bind_listener().await?;
         let listen_port = listener.local_addr()?.port();
 
         let (state_tx, state_rx) = watch::channel(NodeState {
@@ -962,8 +965,10 @@ fn spawn_dial(
             Err(_) => Error::Timeout,
         };
         tracing::debug!("dial to {addr} failed: {outcome}");
+        let pairing = matches!(purpose, DialPurpose::Pair { .. });
         let _ = ev_tx.send(EngineEvent::DialFailed {
             device_id: purpose.trusted_device(),
+            pairing,
             addr,
             error: outcome.to_string(),
         });
@@ -1641,11 +1646,20 @@ impl Supervisor {
             } => self.on_conn_opened(conn_id, pin, addr, inbound, purpose, tx),
             EngineEvent::ConnMessage { conn_id, msg } => self.on_conn_message(conn_id, msg),
             EngineEvent::ConnClosed { conn_id } => self.on_conn_closed(conn_id),
-            EngineEvent::DialFailed { device_id, addr, error } => {
+            EngineEvent::DialFailed {
+                device_id,
+                pairing,
+                addr,
+                error,
+            } => {
                 tracing::debug!(
                     "dial failed (device={:?}, addr={addr}): {error}",
                     device_id
                 );
+                if pairing {
+                    self.active_join_conn = None;
+                    self.warn(format!("Could not connect to {addr}: {error}"));
+                }
             }
             EngineEvent::Discovery(ev) => self.on_discovery(ev),
             EngineEvent::TransferData { transfer_id, conn } => {
@@ -2378,6 +2392,21 @@ impl Supervisor {
             self.publish();
         }
     }
+}
+
+/// Bind the preferred port range first so firewalls can allow a narrow range;
+/// fall back to an OS-assigned ephemeral port if all preferred ports are busy.
+async fn bind_listener() -> Result<TcpListener> {
+    let start = engine_cfg::LISTEN_PORT_START;
+    let end = start + engine_cfg::LISTEN_PORT_COUNT;
+    for port in start..end {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(TcpListener::bind(("0.0.0.0", 0)).await?)
 }
 
 /// Resolve `host` + `port` to a socket address (IPv4/IPv6 literal or hostname).
