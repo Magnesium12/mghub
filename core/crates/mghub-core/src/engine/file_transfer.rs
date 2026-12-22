@@ -127,11 +127,19 @@ impl Supervisor {
         transfer_id: &str,
         reason: &str,
         notify_peer: bool,
+        from_peer_id: Option<&str>,
     ) -> bool {
         let Some(entry) = self.transfers.get(transfer_id) else {
             return false;
         };
         if !entry.lifecycle.is_live() {
+            return false;
+        }
+        if !cancel_owned_by(&entry.peer.id, from_peer_id) {
+            tracing::debug!(
+                "ignoring cancel for transfer {transfer_id}: sender {} does not own it",
+                from_peer_id.unwrap_or_default()
+            );
             return false;
         }
         let peer_id = entry.peer.id.clone();
@@ -554,6 +562,15 @@ impl Supervisor {
     }
 }
 
+/// Local cancellation (`from_peer_id == None`) may cancel any transfer;
+/// peer-originated cancellation may only cancel a transfer owned by that peer.
+fn cancel_owned_by(owner_peer_id: &str, from_peer_id: Option<&str>) -> bool {
+    match from_peer_id {
+        Some(peer_id) => peer_id == owner_peer_id,
+        None => true,
+    }
+}
+
 /// Validate a peer offer against limits and the peer's current permissions.
 /// Every failure path returns a short reason for logs; the wire response is
 /// just `accepted: false`.
@@ -611,6 +628,13 @@ mod tests {
             file_name: "file.bin".into(),
             file_size,
         }
+    }
+
+    #[test]
+    fn peer_cancel_requires_transfer_ownership() {
+        assert!(cancel_owned_by("peer-a", None));
+        assert!(cancel_owned_by("peer-a", Some("peer-a")));
+        assert!(!cancel_owned_by("peer-a", Some("peer-b")));
     }
 
     #[test]

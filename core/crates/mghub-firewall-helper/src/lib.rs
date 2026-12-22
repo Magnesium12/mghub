@@ -197,6 +197,21 @@ impl StateFile {
                 .map_err(|e| format!("could not sync {}: {e}", tmp.display()))?;
             fs::rename(&tmp, path)
                 .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
+            #[cfg(unix)]
+            {
+                let dir = fs::File::open(parent).map_err(|e| {
+                    format!(
+                        "could not open state directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+                dir.sync_all().map_err(|e| {
+                    format!(
+                        "could not sync state directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
             Ok(())
         })();
         if result.is_err() {

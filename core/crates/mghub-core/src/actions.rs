@@ -4,7 +4,10 @@ use crate::error::{Error, Result};
 use crate::state::DeviceStatus;
 
 pub const MAX_URL_BYTES: usize = 2048;
-pub const MAX_LOCK_PIN_BYTES: usize = 64;
+/// Minimum accepted lock PIN length in digits.
+pub const MIN_LOCK_PIN_DIGITS: usize = 4;
+/// Maximum accepted lock PIN length in digits.
+pub const MAX_LOCK_PIN_DIGITS: usize = 12;
 pub const MAX_NETWORK_LABEL_BYTES: usize = 32;
 
 /// Accept only plain web URLs: no credentials, whitespace, control characters
@@ -73,13 +76,17 @@ fn valid_port_suffix(after_bracket: &str) -> bool {
         .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Validate an optional lock PIN. Empty or whitespace-only PINs are rejected.
+/// Validate an optional lock PIN. PINs must be 4-12 ASCII digits.
 pub fn validate_lock_pin(pin: &str) -> Result<()> {
-    if pin.is_empty() || pin.len() > MAX_LOCK_PIN_BYTES {
-        return Err(Error::InvalidInput("lock PIN has an invalid length".into()));
+    if pin.len() < MIN_LOCK_PIN_DIGITS || pin.len() > MAX_LOCK_PIN_DIGITS {
+        return Err(Error::InvalidInput(format!(
+            "lock PIN must be {MIN_LOCK_PIN_DIGITS}-{MAX_LOCK_PIN_DIGITS} digits"
+        )));
     }
-    if pin.trim().is_empty() || pin.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(Error::InvalidInput("lock PIN is not valid".into()));
+    if !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidInput(
+            "lock PIN must contain only digits".into(),
+        ));
     }
     Ok(())
 }
@@ -133,6 +140,12 @@ mod tests {
     #[test]
     fn validates_lock_pin_and_status_bounds() {
         assert!(validate_lock_pin("1234").is_ok());
+        assert!(validate_lock_pin("123456789012").is_ok());
+        assert!(validate_lock_pin("123").is_err());
+        assert!(validate_lock_pin("1234567890123").is_err());
+        assert!(validate_lock_pin("12a4").is_err());
+        assert!(validate_lock_pin("-1234").is_err());
+        assert!(validate_lock_pin(" 1234").is_err());
         assert!(validate_lock_pin("").is_err());
         assert!(validate_lock_pin("   ").is_err());
         let ok = DeviceStatus {

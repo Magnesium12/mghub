@@ -61,7 +61,7 @@ pub fn validate_device_id(id: &str) -> Result<()> {
 }
 
 /// Unicode format characters (category Cf) that can spoof or reorder text.
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(
         c as u32,
         0x00AD

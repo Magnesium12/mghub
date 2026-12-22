@@ -38,6 +38,10 @@ pub mod engine {
     pub const REDIAL_INTERVAL: Duration = Duration::from_secs(3);
     /// User-facing notices disappear after this long.
     pub const NOTICE_TTL: Duration = Duration::from_secs(8);
+    /// Initial delay after a failed remote lock PIN attempt.
+    pub const LOCK_BACKOFF_BASE: Duration = Duration::from_millis(100);
+    /// Maximum delay between remote lock PIN attempts after repeated failures.
+    pub const LOCK_BACKOFF_MAX: Duration = Duration::from_secs(30);
     /// Unknown inbound connections tolerated per IP per window.
     pub const RATE_LIMIT_MAX: usize = 10;
     pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);

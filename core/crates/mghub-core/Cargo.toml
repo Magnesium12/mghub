@@ -24,6 +24,8 @@ qrcode.workspace = true
 if-addrs.workspace = true
 tracing.workspace = true
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+ring.workspace = true
+zeroize.workspace = true
 opus-rs = "0.1.42"
 
 [dev-dependencies]

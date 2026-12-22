@@ -728,7 +728,8 @@ async fn handles_status_lock_find_and_open_url_actions() {
         .send_lock(&pair.joiner_id, Some("0000"))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Wait past the initial failed-PIN backoff before trying again.
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(pair.joiner.state().lock_request.unwrap().revision, 1);
     pair.host
         .send_lock(&pair.joiner_id, Some("4821"))

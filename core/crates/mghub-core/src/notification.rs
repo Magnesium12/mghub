@@ -63,6 +63,26 @@ pub fn preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Strip control/format characters and collapse whitespace for notification
+/// display. Escape sequences become spaces so terminal-like rendering and
+/// bidirectional overrides cannot corrupt or spoof peer-supplied text.
+pub fn sanitize_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_control() || crate::util::is_format_char(ch) || ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +101,15 @@ mod tests {
         assert_eq!(preview("hello \n  world", 40), "hello world");
         let shortened = preview("abcdefghij", 5);
         assert_eq!(shortened, "abcd…");
+    }
+
+    #[test]
+    fn sanitize_strips_control_and_format_characters() {
+        assert_eq!(
+            sanitize_display_text("bad\x1b[31m red\u{202e} text\nnext"),
+            "bad [31m red text next"
+        );
+        assert_eq!(sanitize_display_text("\x07\x1b  ok  "), "ok");
+        assert_eq!(sanitize_display_text("-flag"), "-flag");
     }
 }

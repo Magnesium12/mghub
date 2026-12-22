@@ -18,11 +18,11 @@ Only one Rust source file was not read: `core/crates/mghub-core/tests/e2e.rs` (t
 | 6 | Medium | Blocking DNS resolution in supervisor for QR payload hosts | Small (1-2 hours) | **Fixed** |
 | 7 | Medium | FFI methods panic after `shutdown()` | Small (1-3 hours) | **Fixed** |
 | 8 | Medium | Media receive path lacks rate limits/backpressure; stalled streams persist | Medium (0.5-1 day) | **Fixed** |
-| 9 | Low | `TransferCancel` does not verify sender ownership | Small (1-2 hours) | Open |
-| 10 | Low | Lock PIN stored in plaintext; weak validation and no attempt throttling | Medium (0.5-1 day) | Open |
-| 11 | Low | Wayland clipboard adapter buffers unbounded local clipboard content | Small (0.5 day) | Open |
-| 12 | Low | `notify-send` fallback allows option injection via peer-controlled text | Trivial (15-30 min) | Open |
-| 13 | Low | Firewall helper accepts state path/helper path from environment (hardening) | Trivial (15-30 min) | Open |
+| 9 | Low | `TransferCancel` does not verify sender ownership | Small (1-2 hours) | **Fixed** |
+| 10 | Low | Lock PIN stored in plaintext; weak validation and no attempt throttling | Medium (0.5-1 day) | **Fixed** |
+| 11 | Low | Wayland clipboard adapter buffers unbounded local clipboard content | Small (0.5 day) | **Fixed** |
+| 12 | Low | `notify-send` fallback allows option injection via peer-controlled text | Trivial (15-30 min) | **Fixed** |
+| 13 | Low | Firewall helper accepts state path/helper path from environment (hardening) | Trivial (15-30 min) | **Fixed** |
 
 Effort estimates cover implementation plus focused tests, but not full release/platform validation.
 
@@ -123,6 +123,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 9. `TransferCancel` does not verify sender ownership
 
+- **Status:** Fixed. Peer-originated cancellation now requires matching the transfer's owning peer id; local cancellation remains unrestricted.
 - **Severity:** Low
 - **Effort:** Small (1-2 hours)
 - **Location:** `engine.rs:1850-1852` -> `engine/file_transfer.rs:125-146`
@@ -131,6 +132,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 10. Lock PIN stored in plaintext and weakly validated / not rate-limited
 
+- **Status:** Fixed. PINs must be 4-12 ASCII digits; only a salted PBKDF2-HMAC-SHA256 hash (100k iterations, constant-time ring verification) is stored, legacy plaintext PINs are migrated/zeroized on load, temporary PIN strings are zeroized, and failed remote lock attempts trigger per-peer exponential backoff capped at 30 seconds. OS keychain storage was not added.
 - **Severity:** Low
 - **Effort:** Medium (0.5-1 day)
 - **Locations:**
@@ -142,6 +144,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 11. Wayland clipboard adapter buffers unbounded local clipboard content
 
+- **Status:** Fixed. The `wl-paste --watch` reader now uses a bounded line reader that caps at the base64-encoded clipboard limit and discards oversized lines without buffering; the startup selection read uses a capped pipe read and kills/discards the child if it exceeds the limit.
 - **Severity:** Low
 - **Effort:** Small (0.5 day)
 - **Location:** `mghub-linux/src/clipboard.rs:189-218, 256-268`
@@ -150,6 +153,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 12. `notify-send` fallback allows option injection via peer-controlled text
 
+- **Status:** Fixed. The `notify-send` fallback now inserts `--` before the positional summary/body arguments, and all formatted notification text is stripped of control/format characters with whitespace collapsed before display through either zbus or `notify-send`.
 - **Severity:** Low
 - **Effort:** Trivial (15-30 min)
 - **Location:** `mghub-linux/src/notifications.rs:53-61, 66-80`
@@ -158,6 +162,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 13. Firewall helper accepts state path/helper path from environment (hardening)
 
+- **Status:** Fixed. The production helper always uses the compiled-in state path and ignores `MGHUB_FIREWALL_STATE`; the unprivileged app's `MGHUB_FIREWALL_HELPER` override is gated to `#[cfg(test)]`; the helper fsyncs the state directory after rename.
 - **Severity:** Low
 - **Effort:** Trivial (15-30 min)
 - **Location:** `core/crates/mghub-firewall-helper/src/main.rs:48-52`; related unprivileged test seam in `core/crates/mghub-linux/src/wifi_trust.rs:180-184`
@@ -175,5 +180,5 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 - **Permissions:** clipboard, notifications, files, lock, find, URL, audio, screen, and status paths check live trust-record permission bits; clipboard and remote lock default off.
 - **Unsafe/concurrency:** no `unsafe` in production code; no `std::sync` guard held across `.await`; `streaming.rs` locks are scoped synchronously before cloning senders/listeners.
 - **Adapters:** URL validation enforces HTTP(S), rejects credentials/whitespace/control chars; external commands use separate argv without a shell; `xdg-open` receives validated URLs or core-generated local paths; the `wl-paste --watch` shell command is a fixed constant string.
-- **Firewall helper:** UUID syntax validation, operation allowlist, euid-0 check, fixed firewalld commands, and nonce `create_new` + `0600` + rename state writes are implemented (apart from the environment override above).
+- **Firewall helper:** UUID syntax validation, operation allowlist, euid-0 check, fixed firewalld commands, and nonce `create_new` + `0600` + rename state writes are implemented; the raw state/helper environment overrides are removed from release builds and the state directory is fsynced after rename.
 - **State writes:** `write_atomic` uses `create_new` temp files with explicit mode and rename; trust/settings are single-writer through the `Supervisor` actor.

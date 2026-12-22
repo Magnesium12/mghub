@@ -45,9 +45,9 @@ fn main() -> ExitCode {
         return fail("mghub-firewall-helper must be run through polkit");
     }
 
-    let state_path = env::var_os("MGHUB_FIREWALL_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_PATH));
+    // The production helper always uses the compiled-in root-owned path.
+    // Custom state paths are available only through `execute()` in tests.
+    let state_path = PathBuf::from(DEFAULT_STATE_PATH);
     let system = RealSystem;
     match execute(&op, &uuid, &system, &state_path) {
         Ok(response) => {

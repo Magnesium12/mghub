@@ -592,7 +592,7 @@ impl Node {
             self_status: None,
             blocked_notification_apps: settings.blocked_notification_apps().to_vec(),
             lock_requires_confirmation: settings.lock_requires_confirmation(),
-            has_lock_pin: settings.lock_pin().is_some(),
+            has_lock_pin: settings.has_lock_pin(),
             pairing: None,
             notice: None,
         });
@@ -1543,7 +1543,7 @@ impl Supervisor {
             self_status: self.status.local_view(),
             blocked_notification_apps: self.settings.blocked_notification_apps().to_vec(),
             lock_requires_confirmation: self.settings.lock_requires_confirmation(),
-            has_lock_pin: self.settings.lock_pin().is_some(),
+            has_lock_pin: self.settings.has_lock_pin(),
             pairing: self.pairing_ui(),
             notice: self.notice.as_ref().map(|(msg, _)| msg.clone()),
         }
@@ -1734,7 +1734,7 @@ impl Supervisor {
                 let _ = reply.send(result);
             }
             Command::CancelTransfer { transfer_id } => {
-                self.cancel_transfer_with_reason(&transfer_id, "Cancelled", true);
+                self.cancel_transfer_with_reason(&transfer_id, "Cancelled", true, None);
             }
             Command::SendClipboard { text, reply } => {
                 let result = self.send_clipboard(text);
@@ -2322,7 +2322,12 @@ impl Supervisor {
             Message::TransferOffer(offer) => self.on_transfer_offer(&peer_id, offer),
             Message::TransferResponse(response) => self.on_transfer_response(&peer_id, response),
             Message::TransferCancel(cancel) => {
-                self.cancel_transfer_with_reason(&cancel.transfer_id, "Cancelled by peer", false);
+                self.cancel_transfer_with_reason(
+                    &cancel.transfer_id,
+                    "Cancelled by peer",
+                    false,
+                    Some(&peer_id),
+                );
             }
             Message::StreamRequest(request) => self.on_stream_request(&peer_id, request),
             Message::StreamResponse(response) => self.on_stream_response(&peer_id, response),

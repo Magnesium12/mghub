@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
-use mghub_core::notification::preview;
+use mghub_core::notification::{preview, sanitize_display_text};
 use mghub_core::state::NotificationView;
 use mghub_core::Node;
 
@@ -56,6 +56,7 @@ fn run_notifier(rx: mpsc::Receiver<NotificationView>) {
         if let Err(error) = show_via_zbus(&summary, &body) {
             tracing::debug!("D-Bus notification failed ({error}); trying notify-send");
             let _ = std::process::Command::new("notify-send")
+                .arg("--")
                 .arg(&summary)
                 .arg(&body)
                 .spawn();
@@ -79,7 +80,7 @@ fn format_notification(note: &NotificationView) -> (String, String) {
     } else {
         format!("{} · from {}", preview(&note.body, adapters::NOTIFICATION_BODY_PREVIEW), note.peer_name)
     };
-    (summary, body)
+    (sanitize_display_text(&summary), sanitize_display_text(&body))
 }
 
 fn show_via_zbus(summary: &str, body: &str) -> zbus::Result<()> {

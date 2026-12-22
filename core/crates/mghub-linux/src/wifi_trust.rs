@@ -178,9 +178,12 @@ fn command_exists(name: &str) -> bool {
 }
 
 fn helper_invocation() -> (String, Vec<String>) {
+    // Test-only seam: release builds always launch the installed helper via
+    // the fixed polkit path, ignoring environment overrides.
+    #[cfg(test)]
     if let Some(path) = std::env::var_os("MGHUB_FIREWALL_HELPER") {
-        // Test/dev seam: the app still runs unprivileged; the helper itself
-        // refuses mutations unless its effective UID is 0.
+        // The app still runs unprivileged; the helper itself refuses mutations
+        // unless its effective UID is 0.
         return (path.to_string_lossy().to_string(), Vec::new());
     }
     (
