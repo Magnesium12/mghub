@@ -1,0 +1,172 @@
+# mghub Rust Backend Security Audit
+
+**Date:** 2026-12-21  
+**Scope:** all crates under `core/crates/` (`mghub-core`, `mghub-cli`, `mghub-ffi`, `mghub-linux`, `mghub-firewall-helper`)  
+**Method:** read-only source review; no production files were modified during the audit.
+
+Only one Rust source file was not read: `core/crates/mghub-core/tests/e2e.rs` (test-only). No `unsafe` blocks or `unsafe fn` exist in production source.
+
+## Summary
+
+| # | Severity | Issue | Effort | Status |
+|---|---|---|---|---|
+| 1 | High | Unbounded inbound connection tasks; TLS handshake before authentication/rate limit | Medium (0.5-1 day) | **Fixed** |
+| 2 | High | Unbounded inter-task channels and missing read/write/idle timeouts | Large (1-2 days) | Open |
+| 3 | Medium | Pending file offers lack TTL/count limits; arbitrary `file_size` accepted | Medium (0.5-1 day) | Open |
+| 4 | Medium | Untrusted pairing device ID/name not validated before persistence/display | Small-Medium (0.5 day) | Open |
+| 5 | Medium | mDNS records unvalidated; spoofed records trigger automatic connections | Medium (0.5-1 day) | Open |
+| 6 | Medium | Blocking DNS resolution in supervisor for QR payload hosts | Small (1-2 hours) | Open |
+| 7 | Medium | FFI methods panic after `shutdown()` | Small (1-3 hours) | Open |
+| 8 | Medium | Media receive path lacks rate limits/backpressure; stalled streams persist | Medium (0.5-1 day) | Open |
+| 9 | Low | `TransferCancel` does not verify sender ownership | Small (1-2 hours) | Open |
+| 10 | Low | Lock PIN stored in plaintext; weak validation and no attempt throttling | Medium (0.5-1 day) | Open |
+| 11 | Low | Wayland clipboard adapter buffers unbounded local clipboard content | Small (0.5 day) | Open |
+| 12 | Low | `notify-send` fallback allows option injection via peer-controlled text | Trivial (15-30 min) | Open |
+| 13 | Low | Firewall helper accepts state path/helper path from environment (hardening) | Trivial (15-30 min) | Open |
+
+Effort estimates cover implementation plus focused tests, but not full release/platform validation.
+
+---
+
+## 1. Unbounded inbound connection spawning and handshake-before-rate-limit
+
+- **Status:** Fixed. Inbound admission is now enforced immediately after `accept()` with global and per-IP connection caps, per-IP handshake quotas, bounded pending/unknown connections, early unknown-key rejection when no pairing session is active, trusted-pin synchronization, and shorter inbound/unauthenticated handshake timeouts.
+- **Severity:** High
+- **Effort:** Medium (0.5-1 day)
+- **Location:** `core/crates/mghub-core/src/engine.rs:889-944`; rate limiting only at `engine.rs:1727-1734`
+- **Trigger:** Any LAN host opens many TCP connections to the listening port. `accept_loop` spawns a task per connection with no cap. TLS handshake (up to 8 s) runs before pin lookup, authentication, or the per-IP rate limit. The rate limit only applies after a successful handshake and first frame, only to unknown keys, and only while a pairing session is active. This can exhaust file descriptors, Tokio tasks, memory, and handshake CPU.
+- **Fix:** Add a global inbound-connection semaphore plus per-IP connection/handshake quotas enforced immediately after `accept()` and before spawning handshake work. Bound pending inbound connections. Reject unknown connections early when no pairing session is active. Use a shorter timeout for unauthenticated handshakes.
+
+## 2. Unbounded inter-task channels and missing read/write/idle timeouts
+
+- **Severity:** High
+- **Effort:** Large (1-2 days)
+- **Locations:**
+  - `engine.rs:438-439` — unbounded `ev_tx` / `cmd_tx`
+  - `engine.rs:449` — unbounded discovery channel
+  - `engine.rs:835, 865` — unbounded per-connection outgoing queue; no write timeout
+  - `engine/file_transfer/stream.rs:98-125` — receive waits for handoff then reads with no idle timeout
+  - `engine/streaming/stream.rs:31-125, 202-215` — media send/receive tasks have no write/idle timeout
+  - `transfer.rs:182-216, 267-305` — file chunk loops have no read/write timeout
+- **Trigger:** A paired peer, or an unknown peer during an active pairing window, floods valid 1 MiB CBOR frames faster than the supervisor drains `ev_rx`. Each frame is copied into the unbounded event queue, growing memory without backpressure. Separately, a peer that stops reading blocks the connection pump at `write_message(...).await`; a peer that accepts a transfer/media stream then stops sending leaves tasks, active entries, and partial files alive indefinitely.
+- **Fix:** Replace unbounded channels with bounded `mpsc::channel` and apply backpressure. Add per-connection write timeouts, per-message-type/size rate limits, idle timeouts on transfer/media connections, per-connection and global queued-event caps, and fail/cleanup stalled transfers and streams. Implement incrementally: bounded channels first, then timeouts on connection pumps, then transfer/media paths.
+
+## 3. Pending file offers lack count/TTL limits and accept arbitrary `file_size`
+
+- **Severity:** Medium
+- **Effort:** Medium (0.5-1 day)
+- **Locations:**
+  - `engine/file_transfer.rs:246-267` — `offer_rejection` validates ID and file name but not `file_size`, offer count, or offer age
+  - `engine/file_transfer/store.rs:81-84, 174-178, 211-215` — pending entries have no TTL (`finished_at` is `None`, so `should_keep` always returns true); insertion is unthrottled
+  - `engine/file_transfer.rs:451-488` — accepting spawns receive task using peer-declared `file_size`
+  - `transfer.rs:340-372` — receive writes up to `file_size` with no total quota/disk-space check
+- **Trigger:** A paired peer holding `PERM_FILES` sends repeated valid `TransferOffer` frames with unique IDs and any `u64` `file_size` (including `u64::MAX`). Pending entries accumulate forever in the transfer table and published UI snapshots. If accepted, the peer can stream unbounded data to disk and stall indefinitely.
+- **Fix:** Enforce maximum pending offers per peer and globally; add pending-offer TTL and prune expired pending entries; cap `file_size` to a configurable maximum; check free disk space before and during receive; add receive idle timeout/rate limit.
+
+## 4. Untrusted pairing device ID/name fields not validated before persistence and display
+
+- **Severity:** Medium
+- **Effort:** Small-Medium (0.5 day)
+- **Locations:**
+  - `engine.rs:1864-1876` — `Hello` only checks `proto` and self-ID; `device_id`/`name` can be up to the 1 MiB frame limit
+  - `engine.rs:1880, 1949-1992` — `PairChallenge.device_id`/`name` accepted without validation
+  - `engine.rs:2031-2068` — `PairRequest.device_id`/`name` accepted after only equality checks
+  - `engine.rs:2181-2189` — `finish_pairing` persists values via `TrustedDevice::new`
+  - `trust.rs:139-147` — `TrustedDevice::new` performs no validation
+  - `pairing.rs:80-110` — payload parser caps `device_id` at 64 bytes but does not limit or validate `name`
+- **Trigger:** During an active pairing window, an untrusted peer supplies a near-1 MiB `device_id`/`name` or control/escape characters. After confirmation (or QR auto-confirm), these are written to `trust.json`, cloned into every `NodeState` snapshot, and rendered in UI/CLI/logs. A spoofed ID matching an existing trusted device can replace that record because `TrustStore::insert` removes matching `id` or `pin` (`trust.rs:92-99`).
+- **Fix:** Validate `device_id` (e.g., 32 lowercase hex or bounded alphanumeric/`-_` ≤64 bytes), `name` (nonempty, bounded ≤128 bytes, reject control/format/escape characters), and `PairChallenge.nonce` before use or persistence. Reject silent replacement of existing trusted IDs and require an explicit re-pair flow. Sanitize displayed names.
+
+## 5. mDNS records unvalidated and can trigger automatic connections to arbitrary addresses/ports
+
+- **Severity:** Medium
+- **Effort:** Medium (0.5-1 day)
+- **Locations:**
+  - `discovery.rs:87-112, 144-155` — TXT properties `id`, `pk`, `name` accepted without validation; `known` map is unbounded and keyed by fullname
+  - `engine.rs:449` — unbounded discovery event channel
+  - `engine.rs:2120-2157` — every resolved record is inserted into unbounded `discovered` map and republished
+  - `engine.rs:2159-2177` — when the spoofed `device_id` matches a trusted device not currently connected, the node automatically dials attacker-supplied `addr`/`port`; TLS pin is checked only after the connection attempt
+  - `discovery.rs:142-155` — loopback addresses are explicitly selected as a fallback
+- **Trigger:** A LAN attacker advertises a trusted device's `id` with an arbitrary address/port, causing repeated TCP/TLS connection attempts to attacker-chosen LAN/loopback endpoints. Publishing many distinct IDs/fullnames grows `known`/`discovered` and causes repeated full-state publishes.
+- **Fix:** Validate mDNS property lengths/charsets. Ignore records whose `pin` does not match the trusted record's pinned key before auto-dialing. Auto-dial only previously known addresses (or require explicit user action for new addresses). Cap `known`/`discovered` entries with TTL eviction, rate-limit discovery-triggered dials per device/IP, and ignore loopback/link-local/multicast destinations in production auto-dial.
+
+## 6. Blocking DNS resolution in supervisor for QR payload hosts
+
+- **Severity:** Medium
+- **Effort:** Small (1-2 hours)
+- **Location:** `engine.rs:1445-1465` and `engine.rs:2413-2422`; contrast async timeout path in `start_pair_manual` at `engine.rs:1483-1493`
+- **Trigger:** A scanned/pasted `mghub://pair?...&host=<hostname>` makes `start_pair_with_payload` call synchronous `resolve_addr` (`std::net::ToSocketAddrs`) with no timeout on the supervisor task. Slow/unreachable DNS stalls the single supervisor actor, freezing commands, timeouts, heartbeats, pair expiry, and state updates. Total URI/host length is also not bounded.
+- **Fix:** Make the path async and use timeout-wrapped `tokio::net::lookup_host` as in `start_pair_manual`, or run resolution in `spawn_blocking` with a hard timeout. Validate/bound `host` length and reject malformed addresses before resolution.
+
+## 7. FFI methods panic after `shutdown()`
+
+- **Severity:** Medium
+- **Effort:** Small (1-3 hours)
+- **Location:** `mghub-ffi/src/lib.rs:876-909` (`shutdown` takes the node at line 877; `require_node` panics via `expect("mghub node already shut down")` at line 908; `runtime()` also uses `expect` at line 900)
+- **Trigger:** A platform UI calls `MghubNode::shutdown()` (or races an operation with shutdown) and then calls any method using `require_node()`: `state()`, listener methods, pairing, transfers, streams, clipboard, notifications, lock, permissions, etc. The panic unwinds through UniFFI into Kotlin/Swift and can abort the host process. `shutdown()` is idempotent, but all other exported methods can panic after the first call.
+- **Fix:** Remove `expect` from FFI-reachable helpers. Return a typed `Err(MghubError::Failure/Closed)` for post-shutdown calls or make them safe no-ops. Make `runtime()` non-panicking as well.
+
+## 8. Media receive path lacks rate limits/backpressure; stalled streams persist
+
+- **Severity:** Medium
+- **Effort:** Medium (0.5-1 day)
+- **Location:** `streaming.rs:56-64, 380-443`; `engine/streaming/stream.rs:127-216`
+- **Trigger:** A paired peer with `PERM_SCREEN` streams 8 MiB JPEG frames back-to-back over a dedicated media connection; `receive_video` allocates and forwards every frame synchronously via `dispatch.video_frame`, invoking platform listeners inline on a Tokio worker thread. A stalled audio stream keeps the jitter/tick loop alive with silence concealment indefinitely. Neither receive path has rate caps or idle timeouts.
+- **Fix:** Add per-stream receive rate/bandwidth limits and idle timeouts. Dispatch frames through bounded platform queues instead of inline callbacks, drop or backpressure when the platform sink is saturated, and bound aggregate receive frame allocation.
+
+## 9. `TransferCancel` does not verify sender ownership
+
+- **Severity:** Low
+- **Effort:** Small (1-2 hours)
+- **Location:** `engine.rs:1850-1852` -> `engine/file_transfer.rs:125-146`
+- **Trigger:** Any paired online peer sends `TransferCancel { transfer_id }` for another peer's transfer. `handle_trusted_message` passes only the raw ID to `cancel_transfer_with_reason`, which looks up the global table and cancels any live entry without checking `entry.peer.id == peer_id`. `on_stream_stop` at `engine/streaming.rs:603-612` does check ownership. Transfer IDs are random 128-bit values, so exploitation requires learning/guessing an ID, but the authorization check is missing.
+- **Fix:** Pass `peer_id` into `cancel_transfer_with_reason` and require `entry.peer.id == peer_id` for peer-originated cancellation; keep local cancellation separate. Scope duplicate-ID checks to the peer where practical.
+
+## 10. Lock PIN stored in plaintext and weakly validated / not rate-limited
+
+- **Severity:** Low
+- **Effort:** Medium (0.5-1 day)
+- **Locations:**
+  - `settings.rs:21, 74-86, 103-109` — PIN stored verbatim in `settings.json` (`0600`)
+  - `actions.rs:77-85` — only checks nonempty/≤64 bytes/no control chars; accepts 1-character non-digit PINs
+  - `engine/actions.rs:129-142` — wrong-PIN attempts are rejected with no delay, lockout, or rate limit
+- **Trigger:** Anyone able to read `settings.json` (backup, snapshot, same-user process) obtains the PIN. A paired peer granted `PERM_LOCK` can brute-force a short PIN at network speed. The PIN is also kept in memory as a plain `String`.
+- **Fix:** Store a salted slow hash (Argon2/PBKDF2/scrypt) instead of plaintext, compare in constant time, and zeroize temporaries. Require a minimum numeric PIN length. Add exponential backoff/lockout on failed remote lock attempts. Consider OS keychain storage.
+
+## 11. Wayland clipboard adapter buffers unbounded local clipboard content
+
+- **Severity:** Low
+- **Effort:** Small (0.5 day)
+- **Location:** `mghub-linux/src/clipboard.rs:189-218, 256-268`
+- **Trigger:** Any local application places very large content on the clipboard. `BufReader::new(stdout).lines()` allocates the entire base64-encoded line before checking `MAX_CLIPBOARD_BYTES` at line 212; `read_wayland_text()` uses `Command::output()`, buffering all `wl-paste` stdout without a limit. Large selections can spike memory or OOM the desktop process.
+- **Fix:** Read output incrementally through a bounded reader/`take(limit)` and terminate the child once the cap is exceeded; avoid unbounded `.lines()`; cap and discard the startup selection read as well.
+
+## 12. `notify-send` fallback allows option injection via peer-controlled text
+
+- **Severity:** Low
+- **Effort:** Trivial (15-30 min)
+- **Location:** `mghub-linux/src/notifications.rs:53-61, 66-80`
+- **Trigger:** When the D-Bus notification call fails, the fallback runs `notify-send <summary> <body>` without `--`. `summary`/`body` include peer-controlled `app`, `app_name`, `title`, or `body`; a value beginning with `-` can be parsed as a `notify-send` option. Requires the D-Bus path to fail; this is option injection, not shell command execution.
+- **Fix:** Insert `--` before positional summary/body arguments (or reject/prefix leading `-`) and strip control/escape characters from displayed notification text.
+
+## 13. Firewall helper accepts state path/helper path from environment (hardening)
+
+- **Severity:** Low
+- **Effort:** Trivial (15-30 min)
+- **Location:** `core/crates/mghub-firewall-helper/src/main.rs:48-52`; related unprivileged test seam in `core/crates/mghub-linux/src/wifi_trust.rs:180-184`
+- **Trigger:** The root helper reads `MGHUB_FIREWALL_STATE` as the state file path. Normal `pkexec` sanitizes the environment, so unprivileged callers cannot inject it through polkit; however, a wrapper/sudo invocation that preserves environment variables could point the root-owned helper at an arbitrary state path. The unprivileged app also honors `MGHUB_FIREWALL_HELPER`, letting the environment choose which executable the app launches.
+- **Fix:** Hard-code `DEFAULT_STATE_PATH` in the production binary and keep custom paths only in `execute()` tests. Gate `MGHUB_FIREWALL_STATE` and `MGHUB_FIREWALL_HELPER` behind `#[cfg(test)]` or remove them from release builds. Also fsync the parent directory after the helper state rename for durability.
+
+---
+
+## Checked Areas That Looked Sound
+
+- **TLS/pinning:** rustls verifiers intentionally accept any certificate at the TLS layer, but trusted connections verify `peer_pin` against the trust store before promotion; data connections verify the pending transfer/stream pin; pairing checks QR pin and nonce where present.
+- **Protocol framing:** `read_message` validates length before allocation and caps at 1 MiB; chunk streams validate chunk length before reading and bound it by remaining declared file size.
+- **Transfer file paths:** `validate_file_name` rejects empty/overlong names, separators, NUL/control characters, `.` and `..`; destinations use `create_new` partial files with `0600` and a drop guard; checksum trailer verified before rename.
+- **Streaming caps:** audio packets ≤4000 bytes, video frames ≤8 MiB, dimensions bounded, jitter buffer bounded at 25 packets, media sink queues bounded with `try_send` drop behavior.
+- **Permissions:** clipboard, notifications, files, lock, find, URL, audio, screen, and status paths check live trust-record permission bits; clipboard and remote lock default off.
+- **Unsafe/concurrency:** no `unsafe` in production code; no `std::sync` guard held across `.await`; `streaming.rs` locks are scoped synchronously before cloning senders/listeners.
+- **Adapters:** URL validation enforces HTTP(S), rejects credentials/whitespace/control chars; external commands use separate argv without a shell; `xdg-open` receives validated URLs or core-generated local paths; the `wl-paste --watch` shell command is a fixed constant string.
+- **Firewall helper:** UUID syntax validation, operation allowlist, euid-0 check, fixed firewalld commands, and nonce `create_new` + `0600` + rename state writes are implemented (apart from the environment override above).
+- **State writes:** `write_atomic` uses `create_new` temp files with explicit mode and rename; trust/settings are single-writer through the `Supervisor` actor.

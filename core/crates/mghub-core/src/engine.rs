@@ -31,16 +31,16 @@ mod notifications;
 mod status;
 mod streaming;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -72,8 +72,12 @@ use crate::util::now_unix;
 const PAIRING_WINDOW: Duration = engine_cfg::PAIRING_WINDOW;
 /// How long a joiner waits for the pairing exchange to finish.
 const JOIN_WINDOW: Duration = engine_cfg::JOIN_WINDOW;
-/// TLS handshake timeout for inbound and outbound connections.
+/// TLS handshake timeout for outbound connections.
 const HANDSHAKE_TIMEOUT: Duration = engine_cfg::HANDSHAKE_TIMEOUT;
+/// TLS handshake timeout for inbound connections.
+const INBOUND_HANDSHAKE_TIMEOUT: Duration = engine_cfg::INBOUND_HANDSHAKE_TIMEOUT;
+/// Untrusted inbound connections must send their first frame within this.
+const UNTRUSTED_HANDSHAKE_TIMEOUT: Duration = engine_cfg::UNTRUSTED_HANDSHAKE_TIMEOUT;
 /// Unknown inbound connections must send `Hello` + `PairRequest` within this.
 const INBOUND_UNKNOWN_TTL: Duration = engine_cfg::INBOUND_UNKNOWN_TTL;
 /// Control connections receive a ping every this many 1-second ticks.
@@ -87,6 +91,14 @@ const NOTICE_TTL: Duration = engine_cfg::NOTICE_TTL;
 /// Unknown inbound connections tolerated per IP per window.
 const RATE_LIMIT_MAX: usize = engine_cfg::RATE_LIMIT_MAX;
 const RATE_LIMIT_WINDOW: Duration = engine_cfg::RATE_LIMIT_WINDOW;
+/// Maximum simultaneous inbound connections from one IP address.
+const MAX_INBOUND_CONNECTIONS_PER_IP: usize = engine_cfg::MAX_INBOUND_CONNECTIONS_PER_IP;
+/// Maximum inbound handshakes per IP per window.
+const MAX_INBOUND_HANDSHAKES_PER_IP: usize = engine_cfg::MAX_INBOUND_HANDSHAKES_PER_IP;
+/// Maximum inbound connections waiting for authentication in the supervisor.
+const MAX_PENDING_INBOUND_CONNECTIONS: usize = engine_cfg::MAX_PENDING_INBOUND_CONNECTIONS;
+/// Maximum pending inbound connections from untrusted keys during pairing.
+const MAX_PENDING_UNKNOWN_CONNECTIONS: usize = engine_cfg::MAX_PENDING_UNKNOWN_CONNECTIONS;
 
 /// Connection ids are unique for the lifetime of the process.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -438,10 +450,14 @@ impl Node {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
 
+        // Shared admission control for inbound connections: global and per-IP
+        // concurrency caps, handshake quotas, and early pin/pairing checks.
+        let inbound_gate = InboundGate::new(trust.list().iter().map(|d| d.pin.clone()));
+
         // Accept loop: handshake every inbound connection and start its pump.
         {
             let ev_tx = ev_tx.clone();
-            tokio::spawn(accept_loop(listener, acceptor, ev_tx));
+            tokio::spawn(accept_loop(listener, acceptor, ev_tx, inbound_gate.clone()));
         }
 
         // mDNS discovery (optional): forward discovery events into the engine.
@@ -493,7 +509,7 @@ impl Node {
             active_join_conn: None,
             notice: None,
             dial_attempts: HashMap::new(),
-            rate_limit: HashMap::new(),
+            inbound_gate,
             discovery,
             tick_count: 0,
         };
@@ -819,6 +835,153 @@ fn stopped() -> Error {
 // Connection pumps
 // ---------------------------------------------------------------------------
 
+/// Result of admitting an inbound connection before any TLS work starts.
+struct InboundPermit {
+    gate: Arc<InboundGate>,
+    ip: IpAddr,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for InboundPermit {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let remove = if let Some(active) = state.active_per_ip.get_mut(&self.ip) {
+            *active = active.saturating_sub(1);
+            *active == 0
+        } else {
+            false
+        };
+        if remove {
+            state.active_per_ip.remove(&self.ip);
+        }
+    }
+}
+
+struct InboundGateState {
+    active_per_ip: HashMap<IpAddr, usize>,
+    accepted_per_ip: HashMap<IpAddr, VecDeque<Instant>>,
+    unknown_per_ip: HashMap<IpAddr, VecDeque<Instant>>,
+    trusted_pins: HashSet<String>,
+}
+
+/// Shared admission control for inbound connections. The accept loop consults
+/// it synchronously after `accept()` so hostile peers cannot spawn unbounded
+/// handshake tasks, and the supervisor updates its pairing/trust state.
+struct InboundGate {
+    slots: Arc<Semaphore>,
+    pairing_active: AtomicBool,
+    state: std::sync::Mutex<InboundGateState>,
+}
+
+impl InboundGate {
+    fn new(trusted_pins: impl IntoIterator<Item = String>) -> Arc<Self> {
+        Arc::new(Self {
+            slots: Arc::new(Semaphore::new(engine_cfg::MAX_INBOUND_CONNECTIONS)),
+            pairing_active: AtomicBool::new(false),
+            state: std::sync::Mutex::new(InboundGateState {
+                active_per_ip: HashMap::new(),
+                accepted_per_ip: HashMap::new(),
+                unknown_per_ip: HashMap::new(),
+                trusted_pins: trusted_pins.into_iter().collect(),
+            }),
+        })
+    }
+
+    /// Admit one inbound connection from `ip`, or return `None` immediately if
+    /// the global cap, per-IP concurrency cap, or per-IP handshake quota is hit.
+    fn try_admit(self: &Arc<Self>, ip: IpAddr) -> Option<InboundPermit> {
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+
+        let active = state.active_per_ip.get(&ip).copied().unwrap_or(0);
+        if active >= MAX_INBOUND_CONNECTIONS_PER_IP {
+            return None;
+        }
+
+        let mut recent = state.accepted_per_ip.remove(&ip).unwrap_or_default();
+        while recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= RATE_LIMIT_WINDOW)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= MAX_INBOUND_HANDSHAKES_PER_IP {
+            state.accepted_per_ip.insert(ip, recent);
+            return None;
+        }
+        recent.push_back(now);
+        state.accepted_per_ip.insert(ip, recent);
+        state.active_per_ip.insert(ip, active + 1);
+
+        Some(InboundPermit {
+            gate: self.clone(),
+            ip,
+            _slot: slot,
+        })
+    }
+
+    /// Count one unknown-key handshake from `ip` against the pairing
+    /// brute-force quota.
+    fn allow_unknown(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let recent = state.unknown_per_ip.entry(ip).or_default();
+        while recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= RATE_LIMIT_WINDOW)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= RATE_LIMIT_MAX {
+            return false;
+        }
+        recent.push_back(now);
+        true
+    }
+
+    fn is_trusted_pin(&self, pin: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.trusted_pins.contains(pin)
+    }
+
+    fn replace_trusted_pins(&self, pins: impl IntoIterator<Item = String>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.trusted_pins = pins.into_iter().collect();
+    }
+
+    fn set_pairing_active(&self, active: bool) {
+        self.pairing_active.store(active, Ordering::Release);
+    }
+
+    fn is_pairing_active(&self) -> bool {
+        self.pairing_active.load(Ordering::Acquire)
+    }
+
+    /// Drop expired rate-limit entries so the per-IP maps stay bounded over time.
+    fn prune(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for recent in state.accepted_per_ip.values_mut() {
+            while recent
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= RATE_LIMIT_WINDOW)
+            {
+                recent.pop_front();
+            }
+        }
+        state.accepted_per_ip.retain(|_, recent| !recent.is_empty());
+        for recent in state.unknown_per_ip.values_mut() {
+            while recent
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= RATE_LIMIT_WINDOW)
+            {
+                recent.pop_front();
+            }
+        }
+        state.unknown_per_ip.retain(|_, recent| !recent.is_empty());
+    }
+}
+
 /// Spawn the read/write pump for a freshly handshaken connection and report it
 /// to the supervisor. `initial` is a message already read before handing the
 /// stream over (inbound control connections pre-read `Hello` to tell them apart
@@ -830,6 +993,7 @@ fn spawn_connection(
     purpose: Option<DialPurpose>,
     initial: Option<Message>,
     ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    inbound_permit: Option<InboundPermit>,
 ) -> mpsc::UnboundedSender<Message> {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
@@ -838,6 +1002,7 @@ fn spawn_connection(
     let pin = conn.peer_pin.clone();
 
     tokio::spawn(async move {
+        let _inbound_permit = inbound_permit;
         // Report the connection first so the supervisor always sees ConnOpened
         // before anything the pump reads (both come from this task, in order).
         let opened = EngineEvent::ConnOpened {
@@ -885,8 +1050,14 @@ fn spawn_connection(
     tx
 }
 
-/// Accept inbound TCP connections forever, running the TLS handshake for each.
-async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, ev_tx: mpsc::UnboundedSender<EngineEvent>) {
+/// Accept inbound TCP connections forever, enforcing admission limits before
+/// spawning any TLS handshake work.
+async fn accept_loop(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    gate: Arc<InboundGate>,
+) {
     loop {
         let (tcp, addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -897,15 +1068,45 @@ async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, ev_tx: mpsc::
                 continue;
             }
         };
+        let Some(permit) = gate.try_admit(addr.ip()) else {
+            tracing::debug!("inbound connection from {} rejected by admission limits", addr.ip());
+            drop(tcp);
+            continue;
+        };
         let acceptor = acceptor.clone();
         let ev_tx = ev_tx.clone();
+        let gate = gate.clone();
         tokio::spawn(async move {
-            match timeout(HANDSHAKE_TIMEOUT, transport::accept(&acceptor, tcp)).await {
+            match timeout(INBOUND_HANDSHAKE_TIMEOUT, transport::accept(&acceptor, tcp)).await {
                 Ok(Ok(mut conn)) => {
+                    // Pin lookup happens immediately after the TLS handshake,
+                    // before the first application frame is read. Unknown keys
+                    // are rejected unless a pairing session is open and they
+                    // remain within the per-IP pairing quota.
+                    let trusted = gate.is_trusted_pin(&conn.peer_pin);
+                    if !trusted {
+                        if !gate.is_pairing_active() {
+                            tracing::debug!(
+                                "inbound connection from {addr}: unknown key while no pairing session is active"
+                            );
+                            return;
+                        }
+                        if !gate.allow_unknown(addr.ip()) {
+                            tracing::debug!(
+                                "inbound connection from {addr}: pairing attempt rate limit exceeded"
+                            );
+                            return;
+                        }
+                    }
+                    let first_frame_timeout = if trusted {
+                        INBOUND_HANDSHAKE_TIMEOUT
+                    } else {
+                        UNTRUSTED_HANDSHAKE_TIMEOUT
+                    };
                     // Every inbound connection identifies itself with its first
                     // frame: `Hello` starts a control connection, `TransferOpen`
                     // claims a dedicated file-data transfer connection.
-                    match timeout(HANDSHAKE_TIMEOUT, read_message(&mut conn)).await {
+                    match timeout(first_frame_timeout, read_message(&mut conn)).await {
                         Ok(Ok(Message::Hello(hello))) => {
                             let _tx = spawn_connection(
                                 conn,
@@ -913,6 +1114,7 @@ async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, ev_tx: mpsc::
                                 None,
                                 Some(Message::Hello(hello)),
                                 ev_tx,
+                                Some(permit),
                             );
                         }
                         Ok(Ok(Message::TransferOpen(open))) => {
@@ -955,7 +1157,7 @@ fn spawn_dial(
     tokio::spawn(async move {
         let outcome = match timeout(HANDSHAKE_TIMEOUT, transport::connect(&client_config, addr)).await {
             Ok(Ok(conn)) => {
-                let _tx = spawn_connection(conn, false, Some(purpose), None, ev_tx);
+                let _tx = spawn_connection(conn, false, Some(purpose), None, ev_tx, None);
                 if let Some(reply) = reply {
                     let _ = reply.send(Ok(()));
                 }
@@ -1015,8 +1217,8 @@ struct Supervisor {
     notice: Option<(String, Instant)>,
     /// Last automatic dial time per device id (throttles redials).
     dial_attempts: HashMap<String, Instant>,
-    /// Recent unknown inbound connections per IP (pairing brute-force guard).
-    rate_limit: HashMap<IpAddr, Vec<Instant>>,
+    /// Shared inbound admission control enforced by the accept loop.
+    inbound_gate: Arc<InboundGate>,
     discovery: Option<Discovery>,
     tick_count: u32,
     /// Media streaming state.
@@ -1187,6 +1389,20 @@ impl Supervisor {
         self.publish();
     }
 
+    /// Replace the host pairing session and keep the accept loop's early
+    /// unknown-peer gate in sync.
+    fn set_host_session(&mut self, session: Option<HostSession>) {
+        self.host_session = session;
+        self.inbound_gate
+            .set_pairing_active(self.host_session.is_some());
+    }
+
+    /// Refresh the accept loop's trusted pin set after a trust-store change.
+    fn refresh_trusted_pins(&self) {
+        self.inbound_gate
+            .replace_trusted_pins(self.trust.list().iter().map(|d| d.pin.clone()));
+    }
+
     // ----- shared command helpers -----------------------------------------
 
     /// Send one message to every currently connected trusted peer. Returns
@@ -1243,7 +1459,7 @@ impl Supervisor {
                 self.abort_pairing();
                 let session = self.new_host_session();
                 let uri = session.payload.clone();
-                self.host_session = Some(session);
+                self.set_host_session(Some(session));
                 let _ = reply.send(Ok(uri));
                 self.publish();
             }
@@ -1266,6 +1482,7 @@ impl Supervisor {
                     self.warn(format!("Could not update trust store: {e}"));
                     return;
                 }
+                self.refresh_trusted_pins();
                 // Cancel local transfers/streams and tell the peer before
                 // dropping its control connection.
                 self.cancel_transfers_for_peer(&device_id, "Device forgotten", true);
@@ -1416,7 +1633,7 @@ impl Supervisor {
 
     /// Cancel any pairing session / pending pairing connections.
     fn abort_pairing(&mut self) {
-        self.host_session = None;
+        self.set_host_session(None);
         self.close_host_pending();
         if let Some(id) = self.active_join_conn.take() {
             self.pending.remove(&id);
@@ -1538,7 +1755,7 @@ impl Supervisor {
 
             if !accept {
                 self.active_host_conn = None;
-                self.host_session = None;
+                self.set_host_session(None);
                 self.close_host_pending();
                 let _ = conn.tx.send(Message::PairConfirm { accepted: false });
                 // `conn` (and its sender) is dropped here, closing the connection.
@@ -1711,6 +1928,13 @@ impl Supervisor {
         }
 
         let kind = if inbound {
+            let pending_inbound = self.pending.values().filter(|c| c.inbound).count();
+            if pending_inbound >= MAX_PENDING_INBOUND_CONNECTIONS {
+                tracing::debug!(
+                    "rejecting inbound conn {conn_id} from {addr}: pending inbound limit reached"
+                );
+                return;
+            }
             match &trusted_record {
                 Some(record) => PendingKind::AwaitTrustedHello {
                     device_id: record.id.clone(),
@@ -1720,17 +1944,23 @@ impl Supervisor {
                     if self.host_session.is_none() {
                         return;
                     }
-                    // Throttle unknown inbound keys per IP. Only inbound
-                    // connections count; our own pairing dials must not consume
-                    // the target's budget.
-                    let now = Instant::now();
-                    let attempts = self.rate_limit.entry(addr.ip()).or_default();
-                    attempts.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
-                    if attempts.len() >= RATE_LIMIT_MAX {
-                        tracing::debug!("rate limit exceeded for {}", addr.ip());
-                        return; // dropping `tx` closes the connection
+                    let pending_unknown = self
+                        .pending
+                        .values()
+                        .filter(|c| {
+                            c.inbound
+                                && matches!(
+                                    &c.kind,
+                                    PendingKind::InboundUnknown | PendingKind::HostPairing { .. }
+                                )
+                        })
+                        .count();
+                    if pending_unknown >= MAX_PENDING_UNKNOWN_CONNECTIONS {
+                        tracing::debug!(
+                            "rejecting unknown inbound conn {conn_id} from {addr}: pending pairing limit reached"
+                        );
+                        return;
                     }
-                    attempts.push(now);
                     PendingKind::InboundUnknown
                 }
             }
@@ -1912,7 +2142,7 @@ impl Supervisor {
                     if !accepted {
                         let _ = conn.tx.send(Message::PairConfirm { accepted: false });
                         self.active_host_conn = None;
-                        self.host_session = None;
+                        self.set_host_session(None);
                         self.close_host_pending();
                         self.warn("Pairing was declined by the other device");
                         return None;
@@ -2181,13 +2411,14 @@ impl Supervisor {
     fn finish_pairing(&mut self, conn: PendingConn, peer_id: String, peer_name: String) {
         let record = TrustedDevice::new(peer_id.clone(), peer_name.clone(), conn.pin.clone());
         if let Err(e) = self.trust.insert(record) {
-            self.host_session = None;
+            self.set_host_session(None);
             self.active_host_conn = None;
             self.active_join_conn = None;
             self.warn(format!("Could not save paired device: {e}"));
             return;
         }
-        self.host_session = None;
+        self.refresh_trusted_pins();
+        self.set_host_session(None);
         self.active_host_conn = None;
         self.active_join_conn = None;
         self.notice = None;
@@ -2278,14 +2509,16 @@ impl Supervisor {
 
         // Host pairing window closes once the countdown reaches zero; while
         // it is open, republish every tick so UIs can show the countdown.
-        if let Some(session) = &self.host_session {
-            if now >= session.expires_at {
-                self.host_session = None;
-                self.close_host_pending();
-                dirty = true;
-            } else {
-                dirty = true;
-            }
+        let host_expired = self
+            .host_session
+            .as_ref()
+            .is_some_and(|session| now >= session.expires_at);
+        if host_expired {
+            self.set_host_session(None);
+            self.close_host_pending();
+            dirty = true;
+        } else if self.host_session.is_some() {
+            dirty = true;
         }
 
         // Expire abandoned pending connections.
@@ -2361,11 +2594,8 @@ impl Supervisor {
             self.maybe_dial_trusted(&id, ip, port);
         }
 
-        // Forget stale rate-limit history.
-        self.rate_limit.retain(|_, attempts| {
-            attempts.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
-            !attempts.is_empty()
-        });
+        // Forget stale inbound admission/rate-limit history.
+        self.inbound_gate.prune(now);
 
         // Prune finished transfers after their UI display TTL.
         if self.transfers.prune(now) {
@@ -2440,4 +2670,83 @@ fn best_local_ipv4() -> Option<IpAddr> {
         fallback.get_or_insert(IpAddr::V4(ip));
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn test_ip(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
+    }
+
+    #[test]
+    fn inbound_gate_bounds_per_ip_connections_and_handshakes() {
+        let gate = InboundGate::new(Vec::new());
+        let ip = test_ip(1);
+        let mut permits = Vec::new();
+        for _ in 0..MAX_INBOUND_CONNECTIONS_PER_IP {
+            permits.push(gate.try_admit(ip).expect("within per-IP connection cap"));
+        }
+        assert!(gate.try_admit(ip).is_none(), "per-IP concurrent cap");
+        let other = gate.try_admit(test_ip(2)).expect("other IPs unaffected");
+        permits.clear();
+
+        let mut admitted = MAX_INBOUND_CONNECTIONS_PER_IP;
+        while admitted < MAX_INBOUND_HANDSHAKES_PER_IP {
+            let permit = gate.try_admit(ip).expect("within per-IP handshake quota");
+            drop(permit);
+            admitted += 1;
+        }
+        assert!(gate.try_admit(ip).is_none(), "per-IP handshake quota");
+
+        gate.prune(Instant::now() + RATE_LIMIT_WINDOW + Duration::from_secs(1));
+        assert!(
+            gate.try_admit(ip).is_some(),
+            "handshake quota recovers after window"
+        );
+        drop(other);
+    }
+
+    #[test]
+    fn inbound_gate_bounds_global_connections() {
+        let gate = InboundGate::new(Vec::new());
+        let mut permits = Vec::new();
+        for i in 0..engine_cfg::MAX_INBOUND_CONNECTIONS {
+            let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
+            permits.push(gate.try_admit(ip).expect("within global cap"));
+        }
+        assert!(gate.try_admit(test_ip(200)).is_none(), "global cap");
+        drop(permits.pop());
+        assert!(gate.try_admit(test_ip(200)).is_some(), "slot released");
+    }
+
+    #[test]
+    fn inbound_gate_tracks_trusted_pins_pairing_and_unknown_quota() {
+        let gate = InboundGate::new(["pin-a".to_string()]);
+        assert!(gate.is_trusted_pin("pin-a"));
+        assert!(!gate.is_trusted_pin("pin-b"));
+        gate.replace_trusted_pins(["pin-b".to_string()]);
+        assert!(!gate.is_trusted_pin("pin-a"));
+        assert!(gate.is_trusted_pin("pin-b"));
+
+        assert!(!gate.is_pairing_active());
+        gate.set_pairing_active(true);
+        assert!(gate.is_pairing_active());
+        gate.set_pairing_active(false);
+        assert!(!gate.is_pairing_active());
+
+        let ip = test_ip(9);
+        for _ in 0..RATE_LIMIT_MAX {
+            assert!(gate.allow_unknown(ip));
+        }
+        assert!(!gate.allow_unknown(ip), "unknown pairing quota");
+        assert!(gate.allow_unknown(test_ip(10)), "other IPs unaffected");
+        gate.prune(Instant::now() + RATE_LIMIT_WINDOW + Duration::from_secs(1));
+        assert!(
+            gate.allow_unknown(ip),
+            "unknown pairing quota recovers after window"
+        );
+    }
 }

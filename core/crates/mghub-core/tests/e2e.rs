@@ -63,6 +63,40 @@ where
 }
 
 #[tokio::test]
+async fn unknown_inbound_connection_is_closed_early_without_pairing_session() {
+    let dir = temp_dir("early-reject");
+    let host = start_node(&dir, "Host").await;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], host.state().listen_port));
+
+    // A stranger can finish the TLS handshake (the verifier accepts any key),
+    // but with no pairing session active the host must drop it immediately
+    // after checking the peer pin, without waiting for a first frame.
+    let stranger = mghub_core::identity::DeviceIdentity::generate("Stranger").unwrap();
+    let client_config = stranger.client_config().unwrap();
+    let mut conn = tokio::time::timeout(
+        Duration::from_secs(2),
+        mghub_core::transport::connect(&client_config, addr),
+    )
+    .await
+    .expect("TLS connect timed out")
+    .expect("TLS handshake failed");
+
+    let read = tokio::time::timeout(
+        Duration::from_secs(2),
+        mghub_core::protocol::read_message(&mut conn),
+    )
+    .await;
+    match read {
+        Ok(Err(_)) => {}
+        Err(_) => panic!("host did not close unknown connection promptly"),
+        Ok(Ok(message)) => panic!("unexpected message from host: {message:?}"),
+    }
+
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn manual_pairing_with_code_confirmation() {
     let dir_a = temp_dir("manual-a");
     let dir_b = temp_dir("manual-b");

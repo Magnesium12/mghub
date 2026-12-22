@@ -12,8 +12,22 @@ pub mod engine {
     pub const PAIRING_WINDOW: Duration = Duration::from_secs(60);
     /// How long a joiner waits for the pairing exchange to finish.
     pub const JOIN_WINDOW: Duration = Duration::from_secs(90);
-    /// TLS handshake timeout for inbound and outbound connections.
+    /// TLS handshake timeout for outbound connections.
     pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+    /// TLS handshake timeout for inbound connections.
+    pub const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Untrusted inbound connections must send their first frame within this.
+    pub const UNTRUSTED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+    /// Maximum number of inbound connections admitted at once across all peers.
+    pub const MAX_INBOUND_CONNECTIONS: usize = 128;
+    /// Maximum simultaneous inbound connections admitted from one IP address.
+    pub const MAX_INBOUND_CONNECTIONS_PER_IP: usize = 8;
+    /// Maximum inbound connections admitted per IP within `RATE_LIMIT_WINDOW`.
+    pub const MAX_INBOUND_HANDSHAKES_PER_IP: usize = 30;
+    /// Maximum inbound connections waiting for authentication in the supervisor.
+    pub const MAX_PENDING_INBOUND_CONNECTIONS: usize = 64;
+    /// Maximum pending inbound connections from untrusted keys during pairing.
+    pub const MAX_PENDING_UNKNOWN_CONNECTIONS: usize = 16;
     /// Unknown inbound connections must send `Hello` + `PairRequest` within this.
     pub const INBOUND_UNKNOWN_TTL: Duration = Duration::from_secs(15);
     /// Control connections receive a ping every this many 1-second ticks.
