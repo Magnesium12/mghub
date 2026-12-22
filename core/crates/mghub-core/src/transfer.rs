@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::time::timeout;
 
 use crate::config::transfer as cfg;
 use crate::error::{Error, Result};
@@ -207,7 +208,9 @@ where
             )));
         }
         hasher.update(&buf[..read]);
-        write_chunk(stream, &buf[..read]).await?;
+        timeout(cfg::IO_TIMEOUT, write_chunk(stream, &buf[..read]))
+            .await
+            .map_err(|_| Error::Timeout)??;
         sent += read as u64;
         on_progress(sent);
     }
@@ -234,15 +237,21 @@ where
 {
     let mut file = tokio::fs::File::open(path).await?;
     let hash = send_chunks(&mut file, stream, file_size, &mut on_progress).await?;
-    write_message(
-        stream,
-        &Message::TransferComplete(TransferComplete {
-            transfer_id: transfer_id.to_string(),
-            sha256: hash.clone(),
-        }),
+    timeout(
+        cfg::IO_TIMEOUT,
+        write_message(
+            stream,
+            &Message::TransferComplete(TransferComplete {
+                transfer_id: transfer_id.to_string(),
+                sha256: hash.clone(),
+            }),
+        ),
     )
-    .await?;
-    stream.flush().await?;
+    .await
+    .map_err(|_| Error::Timeout)??;
+    timeout(cfg::IO_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| Error::Timeout)??;
     Ok(hash)
 }
 
@@ -280,7 +289,9 @@ where
 
     while received < file_size {
         let remaining = file_size - received;
-        let len = read_chunk_len(stream).await?;
+        let len = timeout(cfg::IO_TIMEOUT, read_chunk_len(stream))
+            .await
+            .map_err(|_| Error::Timeout)??;
         // Reject an oversized chunk before reading it so a malicious sender
         // cannot force us to buffer more than the declared file size.
         if len as u64 > remaining {
@@ -288,13 +299,16 @@ where
                 "chunk exceeds declared file size ({len} > {remaining} remaining)"
             )));
         }
-        stream.read_exact(&mut buf[..len]).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Error::Closed
-            } else {
-                e.into()
-            }
-        })?;
+        timeout(cfg::IO_TIMEOUT, stream.read_exact(&mut buf[..len]))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    Error::Closed
+                } else {
+                    e.into()
+                }
+            })?;
         hasher.update(&buf[..len]);
         file.write_all(&buf[..len]).await?;
         received += len as u64;
@@ -310,7 +324,10 @@ async fn verify_trailer<S: AsyncRead + Unpin>(
     transfer_id: &str,
     local_hash: &str,
 ) -> Result<()> {
-    match read_message(stream).await? {
+    let message = timeout(cfg::IO_TIMEOUT, read_message(stream))
+        .await
+        .map_err(|_| Error::Timeout)??;
+    match message {
         Message::TransferComplete(complete) => {
             if complete.transfer_id != transfer_id {
                 return Err(Error::Protocol("transfer trailer id mismatch".into()));
@@ -472,6 +489,46 @@ mod tests {
         assert!(matches!(result, Err(Error::Protocol(_))));
         assert!(!dest.exists());
         assert!(!partial_path(&dest, "t2").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_times_out_on_stalled_chunk_and_cleans_partial() {
+        let dir = temp_dir("stall-chunk");
+        let dest = dir.join("stalled.bin");
+        let (_writer, mut reader) = tokio::io::duplex(64);
+
+        let result = receive_file_over(&mut reader, "stall-chunk", 16, &dest, |_| {}).await;
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert!(!dest.exists());
+        assert!(!partial_path(&dest, "stall-chunk").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_times_out_on_missing_trailer_and_cleans_partial() {
+        let dir = temp_dir("stall-trailer");
+        let dest = dir.join("empty.bin");
+        let (_writer, mut reader) = tokio::io::duplex(64);
+
+        let result = receive_file_over(&mut reader, "stall-trailer", 0, &dest, |_| {}).await;
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert!(!dest.exists());
+        assert!(!partial_path(&dest, "stall-trailer").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_times_out_when_peer_stops_reading() {
+        let dir = temp_dir("stall-send");
+        let source = dir.join("input.bin");
+        let data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&source, &data).unwrap();
+
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        let result = send_file_over(&mut writer, "stall-send", &source, data.len() as u64, |_| {})
+            .await;
+        assert!(matches!(result, Err(Error::Timeout)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

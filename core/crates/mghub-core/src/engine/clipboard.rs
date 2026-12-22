@@ -77,7 +77,7 @@ impl Supervisor {
             let Some(tx) = self.trusted.get(&peer_id).map(|conn| conn.tx.clone()) else {
                 continue;
             };
-            if tx.send(message.clone()).is_ok() {
+            if tx.try_send(message.clone()).is_ok() {
                 sent += 1;
             }
         }

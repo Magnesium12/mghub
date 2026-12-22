@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, MissedTickBehavior};
 
-use super::super::{EngineEvent, HANDSHAKE_TIMEOUT};
+use super::super::{EngineEvent, EventTx, CONNECTION_WRITE_TIMEOUT, HANDSHAKE_TIMEOUT};
 use super::StreamOutcome;
 use crate::config::stream as cfg;
 use crate::error::{Error, Result};
@@ -35,7 +35,7 @@ pub(super) async fn run_send_task(
     stream_id: String,
     kind: StreamKind,
     channels: Option<u8>,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
     mut frames_rx: mpsc::Receiver<MediaFrame>,
 ) {
     let result = async {
@@ -47,13 +47,17 @@ pub(super) async fn run_send_task(
                 "media connection peer key mismatch".into(),
             ));
         }
-        write_message(
-            &mut conn,
-            &Message::StreamOpen(StreamOpen {
-                stream_id: stream_id.clone(),
-            }),
+        timeout(
+            CONNECTION_WRITE_TIMEOUT,
+            write_message(
+                &mut conn,
+                &Message::StreamOpen(StreamOpen {
+                    stream_id: stream_id.clone(),
+                }),
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| Error::Timeout)??;
 
         let mut seq: u32 = 0;
         match kind {
@@ -64,7 +68,8 @@ pub(super) async fn run_send_task(
                         continue;
                     };
                     for packet in encoder.push_pcm(&pcm)? {
-                        write_audio_packet(&mut conn, seq, &packet).await?;
+                        write_audio_with_timeout(&mut conn, seq, &packet, cfg::WRITE_TIMEOUT)
+                            .await?;
                         seq = seq.wrapping_add(1);
                     }
                 }
@@ -79,16 +84,24 @@ pub(super) async fn run_send_task(
                     else {
                         continue;
                     };
-                    write_video_frame(&mut conn, seq, width, height, &jpeg).await?;
+                    write_video_with_timeout(
+                        &mut conn,
+                        seq,
+                        width,
+                        height,
+                        &jpeg,
+                        cfg::WRITE_TIMEOUT,
+                    )
+                    .await?;
                     seq = seq.wrapping_add(1);
                 }
             }
         }
-        let _ = conn.shutdown().await;
+        let _ = timeout(CONNECTION_WRITE_TIMEOUT, conn.shutdown()).await;
         Ok::<(), Error>(())
     }
     .await;
-    report_outcome(ev_tx, stream_id, result);
+    report_outcome(ev_tx, stream_id, result).await;
 }
 
 /// Receiver task: wait for the authenticated media connection handed over by
@@ -99,7 +112,7 @@ pub(super) async fn run_receive_task(
     stream_id: String,
     kind: StreamKind,
     channels: Option<u8>,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
     dispatch: Arc<MediaDispatch>,
 ) {
     let result = async {
@@ -121,7 +134,7 @@ pub(super) async fn run_receive_task(
         }
     }
     .await;
-    report_outcome(ev_tx, stream_id, result);
+    report_outcome(ev_tx, stream_id, result).await;
 }
 
 async fn receive_audio(
@@ -139,7 +152,7 @@ async fn receive_audio(
         mpsc::channel::<Result<(u32, Vec<u8>)>>(cfg::PACKET_CHANNEL_CAPACITY);
     let reader = tokio::spawn(async move {
         loop {
-            match read_audio_packet(&mut conn).await {
+            match read_audio_with_timeout(&mut conn, cfg::IDLE_TIMEOUT).await {
                 Ok(packet) => {
                     if packet_tx.send(Ok(packet)).await.is_err() {
                         break;
@@ -204,8 +217,17 @@ async fn receive_video(
     stream_id: &str,
     dispatch: Arc<MediaDispatch>,
 ) -> Result<()> {
+    receive_video_loop(&mut conn, stream_id, &dispatch, cfg::IDLE_TIMEOUT).await
+}
+
+async fn receive_video_loop<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    stream_id: &str,
+    dispatch: &MediaDispatch,
+    idle_limit: Duration,
+) -> Result<()> {
     loop {
-        match read_video_frame(&mut conn).await {
+        match read_video_with_timeout(reader, idle_limit).await {
             Ok((_seq, width, height, jpeg)) => {
                 dispatch.video_frame(stream_id, jpeg, width, height);
             }
@@ -215,15 +237,87 @@ async fn receive_video(
     }
 }
 
+async fn write_audio_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u32,
+    packet: &[u8],
+    limit: Duration,
+) -> Result<()> {
+    timeout(limit, write_audio_packet(writer, seq, packet))
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
+async fn write_video_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u32,
+    width: u32,
+    height: u32,
+    jpeg: &[u8],
+    limit: Duration,
+) -> Result<()> {
+    timeout(limit, write_video_frame(writer, seq, width, height, jpeg))
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
+async fn read_audio_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: Duration,
+) -> Result<(u32, Vec<u8>)> {
+    timeout(limit, read_audio_packet(reader))
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
+async fn read_video_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: Duration,
+) -> Result<(u32, u32, u32, Vec<u8>)> {
+    timeout(limit, read_video_frame(reader))
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
 /// Convert a task result into the supervisor event.
-fn report_outcome(
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
-    stream_id: String,
-    result: Result<()>,
-) {
+async fn report_outcome(ev_tx: EventTx, stream_id: String, result: Result<()>) {
     let outcome = match result {
         Ok(()) | Err(Error::Closed) => StreamOutcome::Ended,
         Err(error) => StreamOutcome::Failed(error.to_string()),
     };
-    let _ = ev_tx.send(EngineEvent::StreamFinished { stream_id, outcome });
+    let _ = ev_tx
+        .send(EngineEvent::StreamFinished { stream_id, outcome })
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test(start_paused = true)]
+    async fn media_reads_time_out_on_idle_connections() {
+        let (_writer, mut reader) = duplex(64);
+        let audio = read_audio_with_timeout(&mut reader, cfg::IDLE_TIMEOUT).await;
+        assert!(matches!(audio, Err(Error::Timeout)));
+        let video = read_video_with_timeout(&mut reader, cfg::IDLE_TIMEOUT).await;
+        assert!(matches!(video, Err(Error::Timeout)));
+
+        let dispatch = MediaDispatch::default();
+        let idle = receive_video_loop(&mut reader, "s", &dispatch, cfg::IDLE_TIMEOUT).await;
+        assert!(matches!(idle, Err(Error::Timeout)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn media_writes_time_out_when_peer_stops_reading() {
+        let (mut writer, _reader) = duplex(1);
+        let audio = write_audio_with_timeout(&mut writer, 0, &[1, 2, 3], cfg::WRITE_TIMEOUT).await;
+        assert!(matches!(audio, Err(Error::Timeout)));
+
+        let (mut writer, _reader) = duplex(1);
+        let video =
+            write_video_with_timeout(&mut writer, 0, 64, 64, &[0xff, 0xd8], cfg::WRITE_TIMEOUT)
+                .await;
+        assert!(matches!(video, Err(Error::Timeout)));
+    }
 }

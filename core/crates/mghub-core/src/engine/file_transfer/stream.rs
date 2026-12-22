@@ -10,10 +10,10 @@ use std::time::Instant;
 
 use rustls::ClientConfig;
 use tokio::io::AsyncWriteExt as _;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::super::{EngineEvent, HANDSHAKE_TIMEOUT};
+use super::super::{EngineEvent, EventTx, CONNECTION_WRITE_TIMEOUT, HANDSHAKE_TIMEOUT};
 use super::{TransferOutcome, PROGRESS_PUBLISH_INTERVAL, TRANSFER_CONNECT_TIMEOUT};
 use crate::error::{Error, Result};
 use crate::protocol::{write_message, Message, TransferOpen};
@@ -23,13 +23,13 @@ use crate::transport::{self, SecureConnection};
 /// Rate-limits transfer progress events so a fast LAN transfer does not flood
 /// the state channel with one update per 1 MiB chunk.
 struct ProgressReporter {
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
     transfer_id: String,
     last_emit: Option<Instant>,
 }
 
 impl ProgressReporter {
-    fn new(ev_tx: mpsc::UnboundedSender<EngineEvent>, transfer_id: String) -> Self {
+    fn new(ev_tx: EventTx, transfer_id: String) -> Self {
         Self {
             ev_tx,
             transfer_id,
@@ -47,7 +47,7 @@ impl ProgressReporter {
                 .map_or(true, |last| now.duration_since(last) >= PROGRESS_PUBLISH_INTERVAL);
         if due {
             self.last_emit = Some(now);
-            let _ = self.ev_tx.send(EngineEvent::TransferProgress {
+            let _ = self.ev_tx.try_send(EngineEvent::TransferProgress {
                 transfer_id: self.transfer_id.clone(),
                 bytes,
             });
@@ -64,7 +64,7 @@ pub(super) async fn run_send_task(
     transfer_id: String,
     path: PathBuf,
     file_size: u64,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
 ) {
     let result = async {
         let mut conn = timeout(HANDSHAKE_TIMEOUT, transport::connect(&client_config, addr))
@@ -75,13 +75,17 @@ pub(super) async fn run_send_task(
                 "data connection peer key mismatch".into(),
             ));
         }
-        write_message(
-            &mut conn,
-            &Message::TransferOpen(TransferOpen {
-                transfer_id: transfer_id.clone(),
-            }),
+        timeout(
+            CONNECTION_WRITE_TIMEOUT,
+            write_message(
+                &mut conn,
+                &Message::TransferOpen(TransferOpen {
+                    transfer_id: transfer_id.clone(),
+                }),
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| Error::Timeout)??;
 
         let mut reporter = ProgressReporter::new(ev_tx.clone(), transfer_id.clone());
         let hash = transfer::send_file_over(&mut conn, &transfer_id, &path, file_size, |bytes| {
@@ -89,12 +93,12 @@ pub(super) async fn run_send_task(
         })
         .await?;
         // Best-effort TLS close; the receiver already has the checksum trailer.
-        let _ = conn.shutdown().await;
+        let _ = timeout(CONNECTION_WRITE_TIMEOUT, conn.shutdown()).await;
         Ok::<String, Error>(hash)
     }
     .await;
 
-    report_outcome(ev_tx, transfer_id, result);
+    report_outcome(ev_tx, transfer_id, result).await;
 }
 
 /// Receiver task: wait for the authenticated data connection (handed over by
@@ -104,7 +108,7 @@ pub(super) async fn run_receive_task(
     transfer_id: String,
     file_size: u64,
     final_path: PathBuf,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
 ) {
     let result = async {
         let mut conn = timeout(TRANSFER_CONNECT_TIMEOUT, conn_rx)
@@ -120,26 +124,24 @@ pub(super) async fn run_receive_task(
             |bytes| reporter.report(bytes, file_size),
         )
         .await?;
-        let _ = conn.shutdown().await;
+        let _ = timeout(CONNECTION_WRITE_TIMEOUT, conn.shutdown()).await;
         Ok::<String, Error>(hash)
     }
     .await;
 
-    report_outcome(ev_tx, transfer_id, result);
+    report_outcome(ev_tx, transfer_id, result).await;
 }
 
 /// Convert a stream task result into the supervisor event both tasks share.
-fn report_outcome(
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
-    transfer_id: String,
-    result: Result<String>,
-) {
+async fn report_outcome(ev_tx: EventTx, transfer_id: String, result: Result<String>) {
     let outcome = match result {
         Ok(sha256) => TransferOutcome::Completed { sha256 },
         Err(error) => TransferOutcome::Failed(error.to_string()),
     };
-    let _ = ev_tx.send(EngineEvent::TransferFinished {
-        transfer_id,
-        outcome,
-    });
+    let _ = ev_tx
+        .send(EngineEvent::TransferFinished {
+            transfer_id,
+            outcome,
+        })
+        .await;
 }

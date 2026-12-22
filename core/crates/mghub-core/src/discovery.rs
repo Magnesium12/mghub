@@ -41,7 +41,7 @@ impl Discovery {
         name: &str,
         pin: &str,
         port: u16,
-        events: mpsc::UnboundedSender<DiscoveryEvent>,
+        events: mpsc::Sender<DiscoveryEvent>,
     ) -> Option<Self> {
         match Self::try_start(device_id, name, pin, port, events) {
             Ok(discovery) => Some(discovery),
@@ -57,7 +57,7 @@ impl Discovery {
         name: &str,
         pin: &str,
         port: u16,
-        events: mpsc::UnboundedSender<DiscoveryEvent>,
+        events: mpsc::Sender<DiscoveryEvent>,
     ) -> std::result::Result<Self, String> {
         // Owned copies so the browse thread can outlive this call.
         let device_id = device_id.to_string();
@@ -103,17 +103,29 @@ impl Discovery {
                                 .unwrap_or("Device")
                                 .to_string();
                             known.insert(fullname, peer_id.to_string());
-                            let _ = events.send(DiscoveryEvent::Resolved {
+                            match events.try_send(DiscoveryEvent::Resolved {
                                 device_id: peer_id.to_string(),
                                 name: peer_name,
                                 pin: peer_pin.to_string(),
                                 addr,
                                 port: resolved.get_port(),
-                            });
+                            }) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    tracing::debug!("discovery event queue full; dropping event");
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
                         }
                         ServiceEvent::ServiceRemoved(_service_type, fullname) => {
                             if let Some(peer_id) = known.remove(&fullname) {
-                                let _ = events.send(DiscoveryEvent::Removed { device_id: peer_id });
+                                match events.try_send(DiscoveryEvent::Removed { device_id: peer_id }) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        tracing::debug!("discovery event queue full; dropping event");
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
                             }
                         }
                         _ => {}

@@ -11,7 +11,7 @@ Only one Rust source file was not read: `core/crates/mghub-core/tests/e2e.rs` (t
 | # | Severity | Issue | Effort | Status |
 |---|---|---|---|---|
 | 1 | High | Unbounded inbound connection tasks; TLS handshake before authentication/rate limit | Medium (0.5-1 day) | **Fixed** |
-| 2 | High | Unbounded inter-task channels and missing read/write/idle timeouts | Large (1-2 days) | Open |
+| 2 | High | Unbounded inter-task channels and missing read/write/idle timeouts | Large (1-2 days) | **Fixed** |
 | 3 | Medium | Pending file offers lack TTL/count limits; arbitrary `file_size` accepted | Medium (0.5-1 day) | Open |
 | 4 | Medium | Untrusted pairing device ID/name not validated before persistence/display | Small-Medium (0.5 day) | Open |
 | 5 | Medium | mDNS records unvalidated; spoofed records trigger automatic connections | Medium (0.5-1 day) | Open |
@@ -39,6 +39,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 2. Unbounded inter-task channels and missing read/write/idle timeouts
 
+- **Status:** Fixed. Supervisor events, commands, discovery events and per-connection outgoing queues are now bounded, with a per-connection queued-event budget and non-blocking control sends/backpressure. Control connections enforce per-frame write deadlines plus per-window caps on total frames, control frames, bulk payload frames and CBOR bytes. File transfers and media streams enforce per-chunk/frame write timeouts, receive/trailer idle timeouts, and fail/clean up stalled tasks, partial files and stream sinks.
 - **Severity:** High
 - **Effort:** Large (1-2 days)
 - **Locations:**

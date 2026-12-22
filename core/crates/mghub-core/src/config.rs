@@ -41,6 +41,32 @@ pub mod engine {
     /// Unknown inbound connections tolerated per IP per window.
     pub const RATE_LIMIT_MAX: usize = 10;
     pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+    /// Global capacity of the supervisor event queue.
+    pub const EVENT_CHANNEL_CAPACITY: usize = 64;
+    /// Maximum queued events from one connection. The supervisor releases a
+    /// permit only after handling the event, so a single peer cannot crowd out
+    /// all other events in the global queue.
+    pub const CONNECTION_EVENT_QUEUE_CAPACITY: usize = 8;
+    /// Capacity of the command queue from UI/platform callers to the supervisor.
+    pub const COMMAND_CHANNEL_CAPACITY: usize = 128;
+    /// Capacity of the mDNS discovery event queue.
+    pub const DISCOVERY_CHANNEL_CAPACITY: usize = 64;
+    /// Capacity of each connection's outgoing message queue.
+    pub const CONNECTION_OUTGOING_CAPACITY: usize = 32;
+    /// Maximum time a single control frame write may take before the
+    /// connection is treated as stalled and closed.
+    pub const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Window for per-connection inbound message/byte rate limits.
+    pub const CONNECTION_RATE_WINDOW: Duration = Duration::from_secs(10);
+    /// Total inbound control frames accepted per connection per window.
+    pub const MAX_CONNECTION_MESSAGES_PER_WINDOW: usize = 240;
+    /// General control frames accepted per connection per window.
+    pub const MAX_CONNECTION_CONTROL_MESSAGES_PER_WINDOW: usize = 120;
+    /// Larger payload frames (clipboard, notification, transfer offer, URL)
+    /// accepted per connection per window.
+    pub const MAX_CONNECTION_BULK_MESSAGES_PER_WINDOW: usize = 30;
+    /// Total CBOR payload bytes accepted per connection per window.
+    pub const MAX_CONNECTION_BYTES_PER_WINDOW: usize = 4 * 1024 * 1024;
     /// Supervisor maintenance tick interval.
     pub const TICK_INTERVAL: Duration = Duration::from_secs(1);
     /// Manual pairing address resolution timeout.
@@ -61,6 +87,9 @@ pub mod transfer {
 
     /// How long a receiver waits for the sender's data connection after accepting.
     pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Maximum time one network chunk read/write (or trailer) may take before
+    /// the transfer is failed as stalled.
+    pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
     /// Finished/failed/cancelled transfers stay visible in UI state this long.
     pub const TERMINAL_TTL: Duration = Duration::from_secs(60);
     /// Minimum spacing between progress state publications per transfer.
@@ -78,6 +107,12 @@ pub mod stream {
 
     /// How long a receiver waits for the sender's media connection.
     pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Maximum time one media frame/packet write may take before the stream
+    /// is failed as stalled.
+    pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Maximum silence on a receiving media connection before the stream is
+    /// failed and cleaned up.
+    pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
     /// How long a sender waits for the peer's `StreamResponse`.
     pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
     /// Finished/failed streams stay visible in UI state this long.

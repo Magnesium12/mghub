@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
+use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -58,8 +59,8 @@ use crate::error::{Error, Result};
 use crate::identity::DeviceIdentity;
 use crate::pairing::{derive_sas, new_nonce, PairingPayload};
 use crate::protocol::{
-    read_message, write_message, Hello, Message, PairChallenge, PairRequest, StreamKind,
-    PROTOCOL_VERSION,
+    read_message, read_message_with_len, write_message, Hello, Message, PairChallenge, PairRequest,
+    StreamKind, PROTOCOL_VERSION,
 };
 use crate::settings::SettingsStore;
 use crate::state::{DeviceStatus, DeviceView, NodeState, PairingUi, StreamStatus};
@@ -99,6 +100,17 @@ const MAX_INBOUND_HANDSHAKES_PER_IP: usize = engine_cfg::MAX_INBOUND_HANDSHAKES_
 const MAX_PENDING_INBOUND_CONNECTIONS: usize = engine_cfg::MAX_PENDING_INBOUND_CONNECTIONS;
 /// Maximum pending inbound connections from untrusted keys during pairing.
 const MAX_PENDING_UNKNOWN_CONNECTIONS: usize = engine_cfg::MAX_PENDING_UNKNOWN_CONNECTIONS;
+/// Maximum time a single control frame write may take before closing.
+const CONNECTION_WRITE_TIMEOUT: Duration = engine_cfg::CONNECTION_WRITE_TIMEOUT;
+/// Window for per-connection inbound message/byte rate limits.
+const CONNECTION_RATE_WINDOW: Duration = engine_cfg::CONNECTION_RATE_WINDOW;
+const MAX_CONNECTION_MESSAGES_PER_WINDOW: usize =
+    engine_cfg::MAX_CONNECTION_MESSAGES_PER_WINDOW;
+const MAX_CONNECTION_CONTROL_MESSAGES_PER_WINDOW: usize =
+    engine_cfg::MAX_CONNECTION_CONTROL_MESSAGES_PER_WINDOW;
+const MAX_CONNECTION_BULK_MESSAGES_PER_WINDOW: usize =
+    engine_cfg::MAX_CONNECTION_BULK_MESSAGES_PER_WINDOW;
+const MAX_CONNECTION_BYTES_PER_WINDOW: usize = engine_cfg::MAX_CONNECTION_BYTES_PER_WINDOW;
 
 /// Connection ids are unique for the lifetime of the process.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -154,7 +166,7 @@ enum EngineEvent {
         addr: SocketAddr,
         inbound: bool,
         purpose: Option<DialPurpose>,
-        tx: mpsc::UnboundedSender<Message>,
+        tx: mpsc::Sender<Message>,
     },
     ConnMessage {
         conn_id: u64,
@@ -197,6 +209,137 @@ enum EngineEvent {
         stream_id: String,
         outcome: StreamOutcome,
     },
+}
+
+/// Envelope for queued supervisor events. Connection pumps attach a permit
+/// from their per-connection budget so one peer cannot occupy the whole global
+/// event queue; the permit is released once the supervisor handles the event.
+struct QueuedEvent {
+    event: EngineEvent,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+/// Bounded sender used by every producer that reports into the supervisor.
+#[derive(Clone)]
+pub(in crate::engine) struct EventTx {
+    tx: mpsc::Sender<QueuedEvent>,
+}
+
+impl EventTx {
+    fn channel(capacity: usize) -> (Self, mpsc::Receiver<QueuedEvent>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (Self { tx }, rx)
+    }
+
+    /// Send an event, waiting for queue capacity when the supervisor is busy.
+    /// Returns `false` if the supervisor has stopped.
+    pub(in crate::engine) async fn send(&self, event: EngineEvent) -> bool {
+        self.tx
+            .send(QueuedEvent {
+                event,
+                _permit: None,
+            })
+            .await
+            .is_ok()
+    }
+
+    /// Send a connection event while holding one of the connection's event
+    /// queue permits until the supervisor handles it.
+    async fn send_with_budget(&self, event: EngineEvent, budget: &Arc<Semaphore>) -> bool {
+        let Ok(permit) = budget.clone().acquire_owned().await else {
+            return false;
+        };
+        self.tx
+            .send(QueuedEvent {
+                event,
+                _permit: Some(permit),
+            })
+            .await
+            .is_ok()
+    }
+
+    /// Non-blocking send for coalescible events such as transfer progress.
+    pub(in crate::engine) fn try_send(&self, event: EngineEvent) -> bool {
+        self.tx
+            .try_send(QueuedEvent {
+                event,
+                _permit: None,
+            })
+            .is_ok()
+    }
+}
+
+/// Per-connection inbound frame limiter. It caps total frames, general control
+/// frames, bulk payload frames and total CBOR bytes per time window.
+struct ConnectionRateLimiter {
+    window_start: Instant,
+    total: usize,
+    control: usize,
+    bulk: usize,
+    bytes: usize,
+}
+
+impl ConnectionRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            total: 0,
+            control: 0,
+            bulk: 0,
+            bytes: 0,
+        }
+    }
+
+    fn allow(&mut self, now: Instant, msg: &Message, frame_len: usize) -> bool {
+        if now.duration_since(self.window_start) >= CONNECTION_RATE_WINDOW {
+            *self = Self::new(now);
+        }
+        self.total = self.total.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(frame_len.saturating_add(4));
+        if matches!(
+            msg,
+            Message::ClipboardText(_)
+                | Message::NotificationPosted(_)
+                | Message::TransferOffer(_)
+                | Message::OpenUrl(_)
+        ) {
+            self.bulk = self.bulk.saturating_add(1);
+        } else if !matches!(msg, Message::Ping(_) | Message::Pong(_)) {
+            self.control = self.control.saturating_add(1);
+        }
+        self.total <= MAX_CONNECTION_MESSAGES_PER_WINDOW
+            && self.control <= MAX_CONNECTION_CONTROL_MESSAGES_PER_WINDOW
+            && self.bulk <= MAX_CONNECTION_BULK_MESSAGES_PER_WINDOW
+            && self.bytes <= MAX_CONNECTION_BYTES_PER_WINDOW
+    }
+}
+
+/// Queue one control message on a bounded per-connection writer queue.
+pub(in crate::engine) fn try_send_control(
+    tx: &mpsc::Sender<Message>,
+    message: Message,
+) -> Result<()> {
+    match tx.try_send(message) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(Error::Internal("control connection is busy".into()))
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(Error::Internal("control connection is closed".into()))
+        }
+    }
+}
+
+/// Write one control frame with a hard deadline so a peer that stops reading
+/// cannot pin the connection pump forever.
+async fn write_control_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &Message,
+    limit: Duration,
+) -> Result<()> {
+    timeout(limit, write_message(writer, message))
+        .await
+        .map_err(|_| Error::Timeout)?
 }
 
 /// Commands sent by [`Node`] methods to the supervisor.
@@ -341,7 +484,7 @@ enum PendingKind {
 
 struct PendingConn {
     id: u64,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     pin: String,
     addr: SocketAddr,
     inbound: bool,
@@ -353,7 +496,7 @@ struct PendingConn {
 
 struct TrustedConn {
     conn_id: u64,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     addr: SocketAddr,
     /// Peer's listening port from its `Hello`, used to dial dedicated streams.
     listen_port: u16,
@@ -383,7 +526,7 @@ struct HostSession {
 /// supervisor task and return immediately (the `async` ones await the
 /// supervisor's acknowledgement).
 pub struct Node {
-    cmd_tx: mpsc::UnboundedSender<Command>,
+    cmd_tx: mpsc::Sender<Command>,
     state_rx: watch::Receiver<NodeState>,
     media_dispatch: Arc<MediaDispatch>,
     media_sinks: Arc<MediaSinks>,
@@ -447,8 +590,8 @@ impl Node {
             notice: None,
         });
 
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
+        let (ev_tx, ev_rx) = EventTx::channel(engine_cfg::EVENT_CHANNEL_CAPACITY);
+        let (cmd_tx, cmd_rx) = mpsc::channel(engine_cfg::COMMAND_CHANNEL_CAPACITY);
 
         // Shared admission control for inbound connections: global and per-IP
         // concurrency caps, handshake quotas, and early pin/pairing checks.
@@ -462,11 +605,12 @@ impl Node {
 
         // mDNS discovery (optional): forward discovery events into the engine.
         let discovery = if config.enable_mdns {
-            let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<DiscoveryEvent>();
+            let (disc_tx, mut disc_rx) =
+                mpsc::channel(engine_cfg::DISCOVERY_CHANNEL_CAPACITY);
             let forward_tx = ev_tx.clone();
             tokio::spawn(async move {
                 while let Some(ev) = disc_rx.recv().await {
-                    if forward_tx.send(EngineEvent::Discovery(ev)).is_err() {
+                    if !forward_tx.send(EngineEvent::Discovery(ev)).await {
                         break;
                     }
                 }
@@ -538,19 +682,19 @@ impl Node {
     /// display as a QR code; the session expires after 60 seconds.
     pub async fn begin_pairing(&self) -> Result<String> {
         let (reply, rx) = oneshot::channel();
-        self.send(Command::BeginPairing { reply })?;
+        self.send(Command::BeginPairing { reply }).await?;
         rx.await.map_err(|_| stopped())?
     }
 
     /// Cancel any host or join pairing interaction in progress.
     pub fn cancel_pairing(&self) {
-        let _ = self.cmd_tx.send(Command::CancelPairing);
+        self.send_now(Command::CancelPairing);
     }
 
     /// Answer a pairing prompt: on the host this accepts/rejects the incoming
     /// request; on the joiner it confirms/rejects the SAS code.
     pub fn confirm_pairing(&self, accept: bool) {
-        let _ = self.cmd_tx.send(Command::ConfirmPairing { accept });
+        self.send_now(Command::ConfirmPairing { accept });
     }
 
     /// Join a host using a scanned or pasted pairing URI.
@@ -559,7 +703,8 @@ impl Node {
         self.send(Command::PairWithPayload {
             payload: payload.to_string(),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -569,25 +714,26 @@ impl Node {
         self.send(Command::PairManual {
             addr: addr.to_string(),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
     /// Remove a paired device from the trust store and drop its connection.
     pub fn forget_device(&self, device_id: &str) {
-        let _ = self.cmd_tx.send(Command::ForgetDevice {
+        self.send_now(Command::ForgetDevice {
             device_id: device_id.to_string(),
         });
     }
 
     /// Dismiss the current notice.
     pub fn clear_notice(&self) {
-        let _ = self.cmd_tx.send(Command::ClearNotice);
+        self.send_now(Command::ClearNotice);
     }
 
     /// Cancel a pending or active transfer and tell the peer.
     pub fn cancel_transfer(&self, transfer_id: &str) {
-        let _ = self.cmd_tx.send(Command::CancelTransfer {
+        self.send_now(Command::CancelTransfer {
             transfer_id: transfer_id.to_string(),
         });
     }
@@ -600,7 +746,8 @@ impl Node {
             device_id: device_id.to_string(),
             path: path.to_path_buf(),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -618,7 +765,8 @@ impl Node {
             accept,
             save_dir,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -630,7 +778,8 @@ impl Node {
         self.send(Command::SendClipboard {
             text: text.to_string(),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -642,7 +791,8 @@ impl Node {
             device_id: device_id.to_string(),
             enabled,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -659,7 +809,8 @@ impl Node {
             permission,
             enabled,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -680,7 +831,8 @@ impl Node {
             title: title.to_string(),
             body: body.to_string(),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -691,7 +843,8 @@ impl Node {
             app: app.to_string(),
             blocked,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -704,13 +857,14 @@ impl Node {
             device_id: device_id.to_string(),
             pin: pin.map(str::to_string),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
     /// Approve or decline a remote lock waiting for local confirmation.
     pub fn respond_lock_request(&self, accept: bool) {
-        let _ = self.cmd_tx.send(Command::RespondLockRequest { accept });
+        self.send_now(Command::RespondLockRequest { accept });
     }
 
     /// Configure the optional PIN required for incoming remote lock commands.
@@ -719,14 +873,16 @@ impl Node {
         self.send(Command::SetLockPin {
             pin: pin.map(str::to_string),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
     /// Require local confirmation before executing an incoming remote lock.
     pub async fn set_lock_requires_confirmation(&self, enabled: bool) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.send(Command::SetLockRequiresConfirmation { enabled, reply })?;
+        self.send(Command::SetLockRequiresConfirmation { enabled, reply })
+            .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -736,7 +892,8 @@ impl Node {
         self.send(Command::SendFind {
             device_id: device_id.to_string(),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -747,14 +904,16 @@ impl Node {
             device_id: device_id.to_string(),
             url: url.to_string(),
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
     /// Publish this device's battery/network status to online paired peers.
     pub async fn set_local_status(&self, status: Option<DeviceStatus>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.send(Command::SetLocalStatus { status, reply })?;
+        self.send(Command::SetLocalStatus { status, reply })
+            .await?;
         rx.await.map_err(|_| stopped())?
     }
 
@@ -778,13 +937,14 @@ impl Node {
             width,
             height,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| stopped())?
     }
 
     /// Stop an active or pending stream and notify the peer.
     pub fn stop_stream(&self, stream_id: &str) {
-        let _ = self.cmd_tx.send(Command::StopStream {
+        self.send_now(Command::StopStream {
             stream_id: stream_id.to_string(),
         });
     }
@@ -803,7 +963,7 @@ impl Node {
     /// Idempotent; further calls after the first do nothing.
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
-        if self.cmd_tx.send(Command::Shutdown { reply }).is_ok() {
+        if self.cmd_tx.send(Command::Shutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
         if let Some(handle) = self.supervisor.lock().await.take() {
@@ -811,8 +971,15 @@ impl Node {
         }
     }
 
-    fn send(&self, cmd: Command) -> Result<()> {
-        self.cmd_tx.send(cmd).map_err(|_| stopped())
+    async fn send(&self, cmd: Command) -> Result<()> {
+        self.cmd_tx.send(cmd).await.map_err(|_| stopped())
+    }
+
+    /// Best-effort non-blocking command enqueue for synchronous UI methods.
+    fn send_now(&self, cmd: Command) {
+        if self.cmd_tx.try_send(cmd).is_err() {
+            tracing::debug!("command queue is full or node stopped; dropping command");
+        }
     }
 }
 
@@ -992,17 +1159,20 @@ fn spawn_connection(
     inbound: bool,
     purpose: Option<DialPurpose>,
     initial: Option<Message>,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
     inbound_permit: Option<InboundPermit>,
-) -> mpsc::UnboundedSender<Message> {
+) -> mpsc::Sender<Message> {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = mpsc::channel(engine_cfg::CONNECTION_OUTGOING_CAPACITY);
     let task_tx = tx.clone();
     let addr = conn.remote_addr;
     let pin = conn.peer_pin.clone();
 
     tokio::spawn(async move {
         let _inbound_permit = inbound_permit;
+        let event_budget = Arc::new(Semaphore::new(
+            engine_cfg::CONNECTION_EVENT_QUEUE_CAPACITY,
+        ));
         // Report the connection first so the supervisor always sees ConnOpened
         // before anything the pump reads (both come from this task, in order).
         let opened = EngineEvent::ConnOpened {
@@ -1013,38 +1183,64 @@ fn spawn_connection(
             purpose,
             tx: task_tx,
         };
-        if ev_tx.send(opened).is_err() {
+        if !ev_tx.send(opened).await {
             return;
         }
         if let Some(initial) = initial {
-            if ev_tx.send(EngineEvent::ConnMessage { conn_id, msg: initial }).is_err() {
+            if !ev_tx
+                .send_with_budget(EngineEvent::ConnMessage { conn_id, msg: initial }, &event_budget)
+                .await
+            {
                 return;
             }
         }
 
         let (mut reader, mut writer) = tokio::io::split(conn);
-        loop {
-            tokio::select! {
-                outgoing = rx.recv() => match outgoing {
-                    Some(msg) => {
-                        if write_message(&mut writer, &msg).await.is_err() {
+        let read_loop = async {
+            let mut limiter = ConnectionRateLimiter::new(Instant::now());
+            loop {
+                match read_message_with_len(&mut reader).await {
+                    Ok((msg, frame_len)) => {
+                        if !limiter.allow(Instant::now(), &msg, frame_len) {
+                            tracing::debug!(
+                                "closing conn {conn_id}: inbound message rate limit exceeded"
+                            );
                             break;
                         }
-                    }
-                    // All senders dropped: supervisor closed this connection.
-                    None => break,
-                },
-                incoming = read_message(&mut reader) => match incoming {
-                    Ok(msg) => {
-                        if ev_tx.send(EngineEvent::ConnMessage { conn_id, msg }).is_err() {
+                        if !ev_tx
+                            .send_with_budget(
+                                EngineEvent::ConnMessage { conn_id, msg },
+                                &event_budget,
+                            )
+                            .await
+                        {
                             break;
                         }
                     }
                     Err(_) => break,
-                },
+                }
             }
+        };
+        let write_loop = async {
+            while let Some(msg) = rx.recv().await {
+                match write_control_message(&mut writer, &msg, CONNECTION_WRITE_TIMEOUT).await {
+                    Ok(()) => {}
+                    Err(Error::Timeout) => {
+                        tracing::debug!("conn {conn_id} write timed out");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!("conn {conn_id} write failed: {e}");
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            _ = read_loop => {}
+            _ = write_loop => {}
         }
-        let _ = ev_tx.send(EngineEvent::ConnClosed { conn_id });
+        let _ = ev_tx.send(EngineEvent::ConnClosed { conn_id }).await;
     });
 
     tx
@@ -1055,7 +1251,7 @@ fn spawn_connection(
 async fn accept_loop(
     listener: TcpListener,
     acceptor: TlsAcceptor,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
     gate: Arc<InboundGate>,
 ) {
     loop {
@@ -1118,16 +1314,20 @@ async fn accept_loop(
                             );
                         }
                         Ok(Ok(Message::TransferOpen(open))) => {
-                            let _ = ev_tx.send(EngineEvent::TransferData {
-                                transfer_id: open.transfer_id,
-                                conn,
-                            });
+                            let _ = ev_tx
+                                .send(EngineEvent::TransferData {
+                                    transfer_id: open.transfer_id,
+                                    conn,
+                                })
+                                .await;
                         }
                         Ok(Ok(Message::StreamOpen(open))) => {
-                            let _ = ev_tx.send(EngineEvent::StreamData {
-                                stream_id: open.stream_id,
-                                conn,
-                            });
+                            let _ = ev_tx
+                                .send(EngineEvent::StreamData {
+                                    stream_id: open.stream_id,
+                                    conn,
+                                })
+                                .await;
                         }
                         Ok(Ok(_)) => {
                             tracing::debug!("inbound connection from {addr}: unexpected first message")
@@ -1151,7 +1351,7 @@ fn spawn_dial(
     client_config: Arc<ClientConfig>,
     addr: SocketAddr,
     purpose: DialPurpose,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
     reply: Option<oneshot::Sender<Result<()>>>,
 ) {
     tokio::spawn(async move {
@@ -1168,12 +1368,14 @@ fn spawn_dial(
         };
         tracing::debug!("dial to {addr} failed: {outcome}");
         let pairing = matches!(purpose, DialPurpose::Pair { .. });
-        let _ = ev_tx.send(EngineEvent::DialFailed {
-            device_id: purpose.trusted_device(),
-            pairing,
-            addr,
-            error: outcome.to_string(),
-        });
+        let _ = ev_tx
+            .send(EngineEvent::DialFailed {
+                device_id: purpose.trusted_device(),
+                pairing,
+                addr,
+                error: outcome.to_string(),
+            })
+            .await;
         if let Some(reply) = reply {
             let _ = reply.send(Err(outcome));
         }
@@ -1193,7 +1395,7 @@ struct Supervisor {
     data_dir: PathBuf,
     listen_port: u16,
     state_tx: watch::Sender<NodeState>,
-    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+    ev_tx: EventTx,
     client_config: Arc<ClientConfig>,
     /// Connections that are not trusted (yet), keyed by connection id.
     pending: HashMap<u64, PendingConn>,
@@ -1230,8 +1432,8 @@ struct Supervisor {
 impl Supervisor {
     async fn run(
         mut self,
-        mut cmd_rx: mpsc::UnboundedReceiver<Command>,
-        mut ev_rx: mpsc::UnboundedReceiver<EngineEvent>,
+        mut cmd_rx: mpsc::Receiver<Command>,
+        mut ev_rx: mpsc::Receiver<QueuedEvent>,
     ) {
         let mut tick = tokio::time::interval(engine_cfg::TICK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1247,7 +1449,11 @@ impl Supervisor {
                     None => break,
                 },
                 ev = ev_rx.recv() => match ev {
-                    Some(ev) => self.handle_event(ev),
+                    Some(ev) => {
+                        let QueuedEvent { event, _permit } = ev;
+                        self.handle_event(event);
+                        drop(_permit);
+                    }
                     None => break,
                 },
                 _ = tick.tick() => self.on_tick(),
@@ -1410,8 +1616,12 @@ impl Supervisor {
     pub(super) fn broadcast_to_trusted(&self, message: &Message) -> usize {
         let mut sent = 0usize;
         for conn in self.trusted.values() {
-            if conn.tx.send(message.clone()).is_ok() {
-                sent += 1;
+            match conn.tx.try_send(message.clone()) {
+                Ok(()) => sent += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::debug!("control queue full; skipping broadcast message");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
         sent
@@ -1422,9 +1632,7 @@ impl Supervisor {
         let Some(conn) = self.trusted.get(device_id) else {
             return Err(Error::InvalidInput("device is not online".into()));
         };
-        conn.tx
-            .send(message.clone())
-            .map_err(|_| Error::Internal("control connection is closed".into()))
+        try_send_control(&conn.tx, message.clone())
     }
 
     /// Whether the peer's live trust record grants `permission` on this device.
@@ -1757,13 +1965,13 @@ impl Supervisor {
                 self.active_host_conn = None;
                 self.set_host_session(None);
                 self.close_host_pending();
-                let _ = conn.tx.send(Message::PairConfirm { accepted: false });
+                let _ = conn.tx.try_send(Message::PairConfirm { accepted: false });
                 // `conn` (and its sender) is dropped here, closing the connection.
                 self.warn("Pairing request declined");
                 return;
             }
 
-            let _ = conn.tx.send(Message::PairConfirm { accepted: true });
+            let _ = conn.tx.try_send(Message::PairConfirm { accepted: true });
             if peer == Some(true) {
                 self.finish_pairing(conn, peer_id, peer_name);
             } else {
@@ -1820,12 +2028,12 @@ impl Supervisor {
 
             if !accept {
                 self.active_join_conn = None;
-                let _ = conn.tx.send(Message::PairConfirm { accepted: false });
+                let _ = conn.tx.try_send(Message::PairConfirm { accepted: false });
                 self.warn("Pairing cancelled");
                 return;
             }
 
-            let _ = conn.tx.send(Message::PairConfirm { accepted: true });
+            let _ = conn.tx.try_send(Message::PairConfirm { accepted: true });
             if peer == Some(true) {
                 if let (Some(peer_id), Some(peer_name)) = (peer_id, peer_name) {
                     self.finish_pairing(conn, peer_id, peer_name);
@@ -1906,7 +2114,7 @@ impl Supervisor {
         addr: SocketAddr,
         inbound: bool,
         purpose: Option<DialPurpose>,
-        tx: mpsc::UnboundedSender<Message>,
+        tx: mpsc::Sender<Message>,
     ) {
         let trusted_record = self.trust.get_by_pin(&pin).cloned();
 
@@ -2000,7 +2208,9 @@ impl Supervisor {
             listen_port: self.listen_port,
             capabilities: stream_cfg::CAPABILITIES,
         });
-        let _ = tx.send(hello);
+        if try_send_control(&tx, hello).is_err() {
+            return;
+        }
 
         tracing::debug!("conn {conn_id} opened from {addr} (inbound={inbound})");
         let is_join = matches!(&kind, PendingKind::JoinPairing { .. });
@@ -2020,11 +2230,18 @@ impl Supervisor {
             },
         );
 
-        if is_join {
-            let _ = tx.send(Message::PairRequest(PairRequest {
-                device_id: self.identity.device_id.clone(),
-                name: self.identity.name.clone(),
-            }));
+        if is_join
+            && try_send_control(
+                &tx,
+                Message::PairRequest(PairRequest {
+                    device_id: self.identity.device_id.clone(),
+                    name: self.identity.name.clone(),
+                }),
+            )
+            .is_err()
+        {
+            self.pending.remove(&conn_id);
+            return;
         }
         self.publish();
     }
@@ -2063,7 +2280,7 @@ impl Supervisor {
         match msg {
             Message::Ping(value) => {
                 if let Some(conn) = self.trusted.get(&peer_id) {
-                    let _ = conn.tx.send(Message::Pong(value));
+                    let _ = conn.tx.try_send(Message::Pong(value));
                 }
             }
             Message::Pong(_) | Message::Hello(_) => {}
@@ -2140,7 +2357,7 @@ impl Supervisor {
             } => match msg {
                 Message::PairConfirm { accepted } => {
                     if !accepted {
-                        let _ = conn.tx.send(Message::PairConfirm { accepted: false });
+                        let _ = conn.tx.try_send(Message::PairConfirm { accepted: false });
                         self.active_host_conn = None;
                         self.set_host_session(None);
                         self.close_host_pending();
@@ -2203,7 +2420,7 @@ impl Supervisor {
                     // Scanning the QR already proves the host's identity, so a QR
                     // join confirms automatically; manual joins ask the user.
                     let local = if auto {
-                        let _ = conn.tx.send(Message::PairConfirm { accepted: true });
+                        let _ = conn.tx.try_send(Message::PairConfirm { accepted: true });
                         Some(true)
                     } else {
                         None
@@ -2297,7 +2514,7 @@ impl Supervisor {
             peer: None,
         };
         self.active_host_conn = Some(conn.id);
-        let _ = conn.tx.send(Message::PairChallenge(PairChallenge {
+        let _ = conn.tx.try_send(Message::PairChallenge(PairChallenge {
             device_id: self.identity.device_id.clone(),
             name: self.identity.name.clone(),
             nonce,
@@ -2451,7 +2668,7 @@ impl Supervisor {
         addr: SocketAddr,
         listen_port: u16,
         capabilities: u32,
-        tx: mpsc::UnboundedSender<Message>,
+        tx: mpsc::Sender<Message>,
         inbound: bool,
         peer_id: &str,
         peer_name: &str,
@@ -2496,7 +2713,7 @@ impl Supervisor {
         self.dial_attempts.remove(peer_id);
         // Presence: send our latest status as soon as the peer reconnects.
         if let (Some(status), Some(conn)) = (self.status.local_view(), self.trusted.get(peer_id)) {
-            let _ = conn.tx.send(Message::StatusUpdate(status));
+            let _ = conn.tx.try_send(Message::StatusUpdate(status));
         }
     }
 
@@ -2558,7 +2775,7 @@ impl Supervisor {
         if self.tick_count % PING_INTERVAL_TICKS == 0 {
             let stamp = now_unix() * 1000;
             for conn in self.trusted.values() {
-                let _ = conn.tx.send(Message::Ping(stamp));
+                let _ = conn.tx.try_send(Message::Ping(stamp));
             }
         }
         let stale: Vec<String> = self
@@ -2748,5 +2965,133 @@ mod tests {
             gate.allow_unknown(ip),
             "unknown pairing quota recovers after window"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_event_queue_applies_global_backpressure() {
+        let (ev_tx, mut ev_rx) = EventTx::channel(2);
+        assert!(ev_tx.send(EngineEvent::ConnClosed { conn_id: 1 }).await);
+        assert!(ev_tx.send(EngineEvent::ConnClosed { conn_id: 2 }).await);
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                ev_tx.send(EngineEvent::ConnClosed { conn_id: 3 })
+            )
+            .await
+            .is_err(),
+            "third event must wait while the bounded queue is full"
+        );
+
+        drop(ev_rx.recv().await.unwrap());
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                ev_tx.send(EngineEvent::ConnClosed { conn_id: 3 })
+            )
+            .await
+            .is_ok(),
+            "draining one queue slot unblocks the sender"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_connection_event_budget_limits_queued_events() {
+        let (ev_tx, mut ev_rx) = EventTx::channel(8);
+        let budget = Arc::new(Semaphore::new(2));
+        for conn_id in 1..=2 {
+            assert!(
+                ev_tx
+                    .send_with_budget(EngineEvent::ConnClosed { conn_id }, &budget)
+                    .await
+            );
+        }
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                ev_tx.send_with_budget(EngineEvent::ConnClosed { conn_id: 3 }, &budget)
+            )
+            .await
+            .is_err(),
+            "one connection cannot exceed its queued-event budget"
+        );
+
+        // The supervisor releases the permit only after handling the event.
+        let first = ev_rx.recv().await.unwrap();
+        drop(first);
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                ev_tx.send_with_budget(EngineEvent::ConnClosed { conn_id: 3 }, &budget)
+            )
+            .await
+            .is_ok(),
+            "handling an event frees that connection's permit"
+        );
+    }
+
+    #[test]
+    fn connection_rate_limiter_enforces_type_and_byte_limits() {
+        let start = Instant::now();
+        let ping = Message::Ping(1);
+
+        let mut total = ConnectionRateLimiter::new(start);
+        for _ in 0..MAX_CONNECTION_MESSAGES_PER_WINDOW {
+            assert!(total.allow(start, &ping, 1));
+        }
+        assert!(!total.allow(start, &ping, 1), "total frame cap");
+        assert!(
+            total.allow(start + CONNECTION_RATE_WINDOW, &ping, 1),
+            "window reset"
+        );
+
+        let bulk = Message::ClipboardText(crate::protocol::ClipboardText {
+            text: "hello".into(),
+        });
+        let mut bulk_limiter = ConnectionRateLimiter::new(start);
+        for _ in 0..MAX_CONNECTION_BULK_MESSAGES_PER_WINDOW {
+            assert!(bulk_limiter.allow(start, &bulk, 1));
+        }
+        assert!(
+            !bulk_limiter.allow(start, &bulk, 1),
+            "bulk payload message cap"
+        );
+
+        let control = Message::FindDevice;
+        let mut control_limiter = ConnectionRateLimiter::new(start);
+        for _ in 0..MAX_CONNECTION_CONTROL_MESSAGES_PER_WINDOW {
+            assert!(control_limiter.allow(start, &control, 1));
+        }
+        assert!(
+            !control_limiter.allow(start, &control, 1),
+            "general control message cap"
+        );
+
+        let mut byte_limiter = ConnectionRateLimiter::new(start);
+        assert!(
+            !byte_limiter.allow(start, &ping, MAX_CONNECTION_BYTES_PER_WINDOW),
+            "per-window byte cap"
+        );
+    }
+
+    #[test]
+    fn control_send_reports_busy_when_bounded_queue_is_full() {
+        let (tx, _rx) = mpsc::channel(1);
+        try_send_control(&tx, Message::Ping(1)).unwrap();
+        assert!(matches!(
+            try_send_control(&tx, Message::Ping(2)),
+            Err(Error::Internal(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_write_times_out_when_peer_stops_reading() {
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        let result = write_control_message(
+            &mut writer,
+            &Message::Ping(1),
+            CONNECTION_WRITE_TIMEOUT,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Timeout)));
     }
 }

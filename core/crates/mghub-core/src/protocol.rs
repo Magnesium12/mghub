@@ -216,6 +216,14 @@ pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Message)
 
 /// Read one framed message. Returns [`Error::Closed`] on a clean EOF.
 pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message> {
+    Ok(read_message_with_len(reader).await?.0)
+}
+
+/// Read one framed message and return its CBOR payload length as well.
+/// Callers use the length to account for bytes against connection rate limits.
+pub(crate) async fn read_message_with_len<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(Message, usize)> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -234,8 +242,9 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
             e.into()
         }
     })?;
-    ciborium::from_reader(body.as_slice())
-        .map_err(|e| Error::Protocol(format!("decode failed: {e}")))
+    let message = ciborium::from_reader(body.as_slice())
+        .map_err(|e| Error::Protocol(format!("decode failed: {e}")))?;
+    Ok((message, len))
 }
 
 #[cfg(test)]

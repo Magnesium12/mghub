@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use self::store::{OutgoingFile, TransferEntry, TransferPeer};
 use self::stream::{run_receive_task, run_send_task};
-use super::{Supervisor, TrustedConn};
+use super::{try_send_control, Supervisor, TrustedConn};
 use crate::config::transfer as cfg;
 use crate::error::{Error, Result};
 use crate::protocol::{Message, TransferCancel, TransferOffer, TransferResponse};
@@ -64,7 +64,7 @@ struct PendingIncoming {
 
 /// Control channel plus peer metadata for a trusted, connected device.
 struct PeerControl {
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     peer: TransferPeer,
 }
 
@@ -79,14 +79,14 @@ impl Supervisor {
         let file = OutgoingFile::inspect(path)?;
 
         let transfer_id = crate::util::random_device_id();
-        peer_control
-            .tx
-            .send(Message::TransferOffer(TransferOffer {
+        try_send_control(
+            &peer_control.tx,
+            Message::TransferOffer(TransferOffer {
                 transfer_id: transfer_id.clone(),
                 file_name: file.file_name.clone(),
                 file_size: file.file_size,
-            }))
-            .map_err(|_| Error::Internal("control connection is closed".into()))?;
+            }),
+        )?;
 
         self.transfers.insert(TransferEntry::outgoing(
             transfer_id.clone(),
@@ -209,7 +209,7 @@ impl Supervisor {
 
     fn send_transfer_cancel(&self, peer_id: &str, transfer_id: &str) {
         if let Some(tx) = self.trusted.get(peer_id).map(|c| c.tx.clone()) {
-            let _ = tx.send(Message::TransferCancel(TransferCancel {
+            let _ = tx.try_send(Message::TransferCancel(TransferCancel {
                 transfer_id: transfer_id.to_string(),
             }));
         }
@@ -228,7 +228,7 @@ impl Supervisor {
                 "declining transfer {} from {peer_id}: {reason}",
                 offer.transfer_id
             );
-            let _ = control.tx.send(Message::TransferResponse(TransferResponse {
+            let _ = control.tx.try_send(Message::TransferResponse(TransferResponse {
                 transfer_id: offer.transfer_id,
                 accepted: false,
             }));
@@ -436,9 +436,9 @@ impl Supervisor {
     fn decline_incoming(
         &mut self,
         transfer_id: String,
-        control_tx: mpsc::UnboundedSender<Message>,
+        control_tx: mpsc::Sender<Message>,
     ) -> Result<()> {
-        let _ = control_tx.send(Message::TransferResponse(TransferResponse {
+        let _ = control_tx.try_send(Message::TransferResponse(TransferResponse {
             transfer_id: transfer_id.clone(),
             accepted: false,
         }));
@@ -451,7 +451,7 @@ impl Supervisor {
     fn accept_incoming(
         &mut self,
         pending: PendingIncoming,
-        control_tx: mpsc::UnboundedSender<Message>,
+        control_tx: mpsc::Sender<Message>,
         save_dir: Option<PathBuf>,
     ) -> Result<()> {
         let final_path = self.receive_destination(save_dir, &pending.file_name)?;
@@ -473,15 +473,15 @@ impl Supervisor {
             entry.task = Some(task);
         }
 
-        if control_tx
-            .send(Message::TransferResponse(TransferResponse {
+        if let Err(error) = try_send_control(
+            &control_tx,
+            Message::TransferResponse(TransferResponse {
                 transfer_id: pending.id.clone(),
                 accepted: true,
-            }))
-            .is_err()
-        {
-            self.fail_transfer(&pending.id, "Control connection closed".into());
-            return Err(Error::Closed);
+            }),
+        ) {
+            self.fail_transfer(&pending.id, error.to_string());
+            return Err(error);
         }
         self.publish();
         Ok(())

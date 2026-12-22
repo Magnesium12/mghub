@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use self::stream::{run_receive_task, run_send_task};
-use super::{Supervisor, TrustedConn};
+use super::{try_send_control, Supervisor, TrustedConn};
 use crate::config::stream as cfg;
 use crate::error::{Error, Result};
 use crate::protocol::{
@@ -291,9 +291,7 @@ impl Supervisor {
             }
         };
 
-        control_tx
-            .send(Message::StreamRequest(request))
-            .map_err(|_| Error::Internal("control connection is closed".into()))?;
+        try_send_control(&control_tx, Message::StreamRequest(request))?;
 
         self.streams.insert(StreamEntry {
             id: stream_id.clone(),
@@ -389,7 +387,7 @@ impl Supervisor {
 
     fn send_stream_stop(&self, peer_id: &str, stream_id: &str) {
         if let Some(tx) = self.trusted.get(peer_id).map(|c| c.tx.clone()) {
-            let _ = tx.send(Message::StreamStop(StreamStop {
+            let _ = tx.try_send(Message::StreamStop(StreamStop {
                 stream_id: stream_id.to_string(),
             }));
         }
@@ -406,9 +404,9 @@ impl Supervisor {
             return;
         };
         let control = &control_tx;
-        let reject = |reason: &str, control: &mpsc::UnboundedSender<Message>| {
+        let reject = |reason: &str, control: &mpsc::Sender<Message>| {
             tracing::debug!("declining stream {} from {peer_id}: {reason}", request.stream_id);
-            let _ = control.send(Message::StreamResponse(StreamResponse {
+            let _ = control.try_send(Message::StreamResponse(StreamResponse {
                 stream_id: request.stream_id.clone(),
                 accepted: false,
             }));
@@ -527,17 +525,17 @@ impl Supervisor {
             recv_conn_tx: Some(conn_tx),
         });
 
-        if control
-            .send(Message::StreamResponse(StreamResponse {
+        if let Err(error) = try_send_control(
+            &control_tx,
+            Message::StreamResponse(StreamResponse {
                 stream_id: request.stream_id.clone(),
                 accepted: true,
-            }))
-            .is_err()
-        {
+            }),
+        ) {
             self.finish_stream(
                 &request.stream_id,
                 StreamStatus::Failed,
-                Some("Control connection closed".into()),
+                Some(error.to_string()),
             );
         }
         self.publish();

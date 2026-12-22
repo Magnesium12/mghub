@@ -7,6 +7,11 @@ use mghub_core::state::{
     DeviceStatus, PairingUi, StreamDirection, StreamKind, StreamStatus, TransferDirection,
     TransferStatus,
 };
+use mghub_core::config::engine as engine_cfg;
+use mghub_core::identity::DeviceIdentity;
+use mghub_core::protocol::{
+    read_message, write_message, Hello, Message, PROTOCOL_VERSION,
+};
 use mghub_core::streaming::{
     AudioCodecParams, MediaFrame, MediaListener, OPUS_SAMPLE_RATE, OPUS_SAMPLES_PER_FRAME,
 };
@@ -94,6 +99,56 @@ async fn unknown_inbound_connection_is_closed_early_without_pairing_session() {
 
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn control_connection_closes_after_inbound_rate_limit_exceeded() {
+    let pair = pair_nodes("rate-limit").await;
+    let host_addr = std::net::SocketAddr::from(([127, 0, 0, 1], pair.host.state().listen_port));
+    let identity = DeviceIdentity::load_or_create(&pair.dir_b, "Joiner").unwrap();
+    let client_config = identity.client_config().unwrap();
+    let mut conn = tokio::time::timeout(
+        Duration::from_secs(2),
+        mghub_core::transport::connect(&client_config, host_addr),
+    )
+    .await
+    .expect("TLS connect timed out")
+    .expect("TLS handshake failed");
+
+    write_message(
+        &mut conn,
+        &Message::Hello(Hello {
+            device_id: identity.device_id.clone(),
+            name: identity.name.clone(),
+            proto: PROTOCOL_VERSION,
+            listen_port: pair.joiner.state().listen_port,
+            capabilities: 0,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Send more frames than one connection is allowed per window. Writes may
+    // fail once the host closes mid-flood; either way the connection must end.
+    for seq in 0..engine_cfg::MAX_CONNECTION_MESSAGES_PER_WINDOW as u64 + 5 {
+        if write_message(&mut conn, &Message::Ping(seq)).await.is_err() {
+            break;
+        }
+    }
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if read_message(&mut conn).await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "host did not close a connection that exceeded the inbound frame limit"
+    );
+    shutdown_pair(pair).await;
 }
 
 #[tokio::test]
