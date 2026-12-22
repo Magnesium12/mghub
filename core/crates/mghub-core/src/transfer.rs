@@ -53,6 +53,40 @@ pub fn validate_file_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reject file sizes above the configured maximum.
+///
+/// Offers carry a peer-declared size; bounding it prevents a peer from
+/// reserving unbounded space or streaming indefinitely.
+pub fn validate_file_size(file_size: u64) -> Result<()> {
+    if file_size > cfg::MAX_FILE_SIZE {
+        return Err(Error::InvalidInput(format!(
+            "file size {file_size} exceeds maximum {}",
+            cfg::MAX_FILE_SIZE
+        )));
+    }
+    Ok(())
+}
+
+/// Bytes currently available to unprivileged writers on the filesystem
+/// containing `path`.
+pub fn available_disk_space(path: &Path) -> Result<u64> {
+    let stats = rustix::fs::statvfs(path).map_err(|e| Error::Io(e.into()))?;
+    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
+/// Check that `path`'s filesystem can hold `needed` more bytes without
+/// consuming the configured safety margin.
+pub fn ensure_free_space(path: &Path, needed: u64) -> Result<()> {
+    let required = needed.saturating_add(cfg::DISK_SPACE_MARGIN);
+    let available = available_disk_space(path)?;
+    if available < required {
+        return Err(Error::InvalidInput(format!(
+            "not enough free disk space: need {required} bytes, {available} available"
+        )));
+    }
+    Ok(())
+}
+
 /// Accept only bounded ids made of letters, digits, `-` and `_`.
 ///
 /// Transfer ids are used in hidden partial-file names on the receiver, so a
@@ -235,6 +269,7 @@ where
     S: AsyncWrite + Unpin,
     F: FnMut(u64),
 {
+    validate_file_size(file_size)?;
     let mut file = tokio::fs::File::open(path).await?;
     let hash = send_chunks(&mut file, stream, file_size, &mut on_progress).await?;
     timeout(
@@ -277,6 +312,7 @@ async fn receive_chunks<S, F>(
     stream: &mut S,
     file_size: u64,
     file: &mut tokio::fs::File,
+    space_path: &Path,
     on_progress: &mut F,
 ) -> Result<String>
 where
@@ -289,6 +325,7 @@ where
 
     while received < file_size {
         let remaining = file_size - received;
+        ensure_free_space(space_path, remaining)?;
         let len = timeout(cfg::IO_TIMEOUT, read_chunk_len(stream))
             .await
             .map_err(|_| Error::Timeout)??;
@@ -359,10 +396,12 @@ where
     S: AsyncRead + Unpin,
     F: FnMut(u64),
 {
+    validate_file_size(file_size)?;
     let parent = final_path
         .parent()
         .ok_or_else(|| Error::Internal("destination path has no parent".into()))?;
     tokio::fs::create_dir_all(parent).await?;
+    ensure_free_space(parent, file_size)?;
 
     // The guard removes the hidden partial file on every early return or task
     // abort; it is disarmed only after the atomic rename succeeds.
@@ -371,7 +410,8 @@ where
     let std_file = create_partial_file(&temp_path)?;
     let mut file = tokio::fs::File::from_std(std_file);
 
-    let local_hash = receive_chunks(stream, file_size, &mut file, &mut on_progress).await?;
+    let local_hash =
+        receive_chunks(stream, file_size, &mut file, parent, &mut on_progress).await?;
 
     // Persist the bytes before exposing the file under its final name. If we
     // crash after rename, the file is durable; if we crash before, only a
@@ -409,6 +449,33 @@ mod tests {
         assert!(validate_file_name("../secret").is_err());
         assert!(validate_file_name("a/b").is_err());
         assert!(validate_file_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_file_sizes_and_insufficient_disk_space() {
+        assert!(validate_file_size(0).is_ok());
+        assert!(validate_file_size(cfg::MAX_FILE_SIZE).is_ok());
+        assert!(validate_file_size(cfg::MAX_FILE_SIZE + 1).is_err());
+        assert!(ensure_free_space(std::env::temp_dir().as_path(), u64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn receive_rejects_oversized_declared_file_before_touching_disk() {
+        let dir = temp_dir("oversize");
+        let dest = dir.join("huge.bin");
+        let (_writer, mut reader) = tokio::io::duplex(64);
+        let result = receive_file_over(
+            &mut reader,
+            "oversize",
+            cfg::MAX_FILE_SIZE + 1,
+            &dest,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(result, Err(Error::InvalidInput(_))));
+        assert!(!dest.exists());
+        assert!(!partial_path(&dest, "oversize").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

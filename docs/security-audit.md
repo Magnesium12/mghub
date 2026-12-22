@@ -12,12 +12,12 @@ Only one Rust source file was not read: `core/crates/mghub-core/tests/e2e.rs` (t
 |---|---|---|---|---|
 | 1 | High | Unbounded inbound connection tasks; TLS handshake before authentication/rate limit | Medium (0.5-1 day) | **Fixed** |
 | 2 | High | Unbounded inter-task channels and missing read/write/idle timeouts | Large (1-2 days) | **Fixed** |
-| 3 | Medium | Pending file offers lack TTL/count limits; arbitrary `file_size` accepted | Medium (0.5-1 day) | Open |
-| 4 | Medium | Untrusted pairing device ID/name not validated before persistence/display | Small-Medium (0.5 day) | Open |
-| 5 | Medium | mDNS records unvalidated; spoofed records trigger automatic connections | Medium (0.5-1 day) | Open |
-| 6 | Medium | Blocking DNS resolution in supervisor for QR payload hosts | Small (1-2 hours) | Open |
-| 7 | Medium | FFI methods panic after `shutdown()` | Small (1-3 hours) | Open |
-| 8 | Medium | Media receive path lacks rate limits/backpressure; stalled streams persist | Medium (0.5-1 day) | Open |
+| 3 | Medium | Pending file offers lack TTL/count limits; arbitrary `file_size` accepted | Medium (0.5-1 day) | **Fixed** |
+| 4 | Medium | Untrusted pairing device ID/name not validated before persistence/display | Small-Medium (0.5 day) | **Fixed** |
+| 5 | Medium | mDNS records unvalidated; spoofed records trigger automatic connections | Medium (0.5-1 day) | **Fixed** |
+| 6 | Medium | Blocking DNS resolution in supervisor for QR payload hosts | Small (1-2 hours) | **Fixed** |
+| 7 | Medium | FFI methods panic after `shutdown()` | Small (1-3 hours) | **Fixed** |
+| 8 | Medium | Media receive path lacks rate limits/backpressure; stalled streams persist | Medium (0.5-1 day) | **Fixed** |
 | 9 | Low | `TransferCancel` does not verify sender ownership | Small (1-2 hours) | Open |
 | 10 | Low | Lock PIN stored in plaintext; weak validation and no attempt throttling | Medium (0.5-1 day) | Open |
 | 11 | Low | Wayland clipboard adapter buffers unbounded local clipboard content | Small (0.5 day) | Open |
@@ -54,6 +54,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 3. Pending file offers lack count/TTL limits and accept arbitrary `file_size`
 
+- **Status:** Fixed. Offers are capped at a configurable file size, pending offers are limited per peer and globally, unanswered offers expire after a TTL and are pruned (with a decline response to the peer), and free disk space is checked before accepting and while receiving.
 - **Severity:** Medium
 - **Effort:** Medium (0.5-1 day)
 - **Locations:**
@@ -66,6 +67,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 4. Untrusted pairing device ID/name fields not validated before persistence and display
 
+- **Status:** Fixed. Device ids, names and pairing nonces are validated on Hello/PairChallenge/PairRequest/payload parsing and before trust-store persistence; trust insertion rejects silent id/pin replacement; displayed names are sanitized.
 - **Severity:** Medium
 - **Effort:** Small-Medium (0.5 day)
 - **Locations:**
@@ -80,6 +82,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 5. mDNS records unvalidated and can trigger automatic connections to arbitrary addresses/ports
 
+- **Status:** Fixed. mDNS records validate id/name/pin/port/fullname limits; spoofed pins for trusted ids are ignored; auto-dial only targets previously authenticated addresses (persisted per paired device), rejects loopback/link-local/multicast/unspecified destinations, and is rate-limited per device and per IP. Known and discovered maps are capped and TTL-pruned.
 - **Severity:** Medium
 - **Effort:** Medium (0.5-1 day)
 - **Locations:**
@@ -93,6 +96,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 6. Blocking DNS resolution in supervisor for QR payload hosts
 
+- **Status:** Fixed. Payload pairing now resolves asynchronously with the shared timeout, and pairing URI/host lengths and host characters are validated before resolution.
 - **Severity:** Medium
 - **Effort:** Small (1-2 hours)
 - **Location:** `engine.rs:1445-1465` and `engine.rs:2413-2422`; contrast async timeout path in `start_pair_manual` at `engine.rs:1483-1493`
@@ -101,6 +105,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 7. FFI methods panic after `shutdown()`
 
+- **Status:** Fixed. FFI helpers no longer panic: fallible methods return `MghubError::Failure` after shutdown, infallible methods become safe no-ops (or return an empty state), and `runtime()` returns an `Option`.
 - **Severity:** Medium
 - **Effort:** Small (1-3 hours)
 - **Location:** `mghub-ffi/src/lib.rs:876-909` (`shutdown` takes the node at line 877; `require_node` panics via `expect("mghub node already shut down")` at line 908; `runtime()` also uses `expect` at line 900)
@@ -109,6 +114,7 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 
 ## 8. Media receive path lacks rate limits/backpressure; stalled streams persist
 
+- **Status:** Fixed. Per-stream receive budgets limit audio packets/bytes and screen frames/bytes per window; audio playback fails after an idle gap; platform media delivery now uses a dedicated dispatcher thread with a bounded count/byte queue that drops frames when saturated instead of invoking callbacks inline; aggregate queued frame memory is capped.
 - **Severity:** Medium
 - **Effort:** Medium (0.5-1 day)
 - **Location:** `streaming.rs:56-64, 380-443`; `engine/streaming/stream.rs:127-216`

@@ -10,6 +10,7 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::config::transfer as cfg;
 use crate::error::{Error, Result};
 use crate::protocol::TransferOffer;
 use crate::state::{TransferDirection, TransferStatus, TransferView};
@@ -17,6 +18,15 @@ use crate::transfer;
 use crate::transport::SecureConnection;
 
 use super::TRANSFER_TERMINAL_TTL;
+
+/// An unanswered offer that expired and was marked cancelled.
+pub(super) struct ExpiredPending {
+    pub(super) id: String,
+    pub(super) peer_id: String,
+    /// Incoming offers should be declined on the wire so the sender can stop
+    /// waiting; outgoing offers only need local cleanup.
+    pub(super) incoming: bool,
+}
 
 /// Peer metadata captured when a transfer starts. Keeping it owned means a
 /// transfer can finish rendering correctly even after the trust record changes.
@@ -42,6 +52,8 @@ pub(super) struct TransferLifecycle {
     pub(super) sha256: Option<String>,
     /// Set when the transfer reaches a terminal state; drives TTL pruning.
     pub(super) finished_at: Option<Instant>,
+    /// Creation time, used to expire unanswered offers.
+    pub(super) created_at: Instant,
 }
 
 impl TransferLifecycle {
@@ -52,6 +64,7 @@ impl TransferLifecycle {
             error: None,
             sha256: None,
             finished_at: None,
+            created_at: Instant::now(),
         }
     }
 
@@ -81,6 +94,11 @@ impl TransferLifecycle {
     pub(super) fn should_keep(&self, now: Instant) -> bool {
         self.finished_at
             .map_or(true, |finished| now.duration_since(finished) <= TRANSFER_TERMINAL_TTL)
+    }
+
+    pub(super) fn pending_expired(&self, now: Instant) -> bool {
+        self.status == TransferStatus::Pending
+            && now.duration_since(self.created_at) > cfg::PENDING_TTL
     }
 }
 
@@ -214,6 +232,43 @@ impl TransferStore {
         self.entries.len() != before
     }
 
+    /// Expire unanswered offers older than `PENDING_TTL`, marking them
+    /// cancelled so they remain visible for the terminal display window.
+    pub(super) fn expire_pending(&mut self, now: Instant) -> Vec<ExpiredPending> {
+        let mut expired = Vec::new();
+        for entry in self.entries.values_mut() {
+            if entry.lifecycle.pending_expired(now) {
+                entry
+                    .lifecycle
+                    .finish(TransferStatus::Cancelled, Some("Offer expired".into()));
+                expired.push(ExpiredPending {
+                    id: entry.id.clone(),
+                    peer_id: entry.peer.id.clone(),
+                    incoming: entry.direction == TransferDirection::Receive,
+                });
+            }
+        }
+        expired
+    }
+
+    /// Number of pending offers in the table (both directions).
+    pub(super) fn pending_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.lifecycle.status == TransferStatus::Pending)
+            .count()
+    }
+
+    /// Number of pending offers associated with one peer.
+    pub(super) fn pending_count_for_peer(&self, peer_id: &str) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.peer.id == peer_id && entry.lifecycle.status == TransferStatus::Pending
+            })
+            .count()
+    }
+
     /// Paths reserved by in-flight receives so two simultaneous transfers
     /// cannot race to the same final filename. Terminal entries are skipped:
     /// a completed file is already covered by the `exists()` check, while a
@@ -266,6 +321,7 @@ impl OutgoingFile {
                 path.display()
             )));
         }
+        transfer::validate_file_size(metadata.len())?;
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -277,6 +333,50 @@ impl OutgoingFile {
             file_name,
             file_size: metadata.len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn incoming(id: &str, peer_id: &str) -> TransferEntry {
+        TransferEntry::incoming(
+            TransferOffer {
+                transfer_id: id.into(),
+                file_name: "file.txt".into(),
+                file_size: 10,
+            },
+            TransferPeer::new(peer_id.into(), "Peer".into(), "pin".into()),
+        )
+    }
+
+    #[test]
+    fn pending_offers_expire_and_are_pruned_after_terminal_ttl() {
+        let mut store = TransferStore::new();
+        store.insert(incoming("t1", "peer-a"));
+        store.insert(incoming("t2", "peer-a"));
+        store.insert(incoming("t3", "peer-b"));
+        assert_eq!(store.pending_count(), 3);
+        assert_eq!(store.pending_count_for_peer("peer-a"), 2);
+        assert_eq!(store.pending_count_for_peer("peer-b"), 1);
+
+        assert!(store.expire_pending(Instant::now()).is_empty());
+        let now = Instant::now() + cfg::PENDING_TTL + Duration::from_secs(1);
+        let expired = store.expire_pending(now);
+        assert_eq!(expired.len(), 3);
+        assert!(expired.iter().all(|offer| offer.incoming));
+        assert_eq!(store.pending_count(), 0);
+
+        let entry = store.get("t1").unwrap();
+        assert_eq!(entry.lifecycle.status, TransferStatus::Cancelled);
+        assert_eq!(entry.lifecycle.error.as_deref(), Some("Offer expired"));
+
+        // Expired offers stay visible for the terminal display window.
+        assert!(!store.prune(Instant::now()));
+        assert!(store.prune(Instant::now() + TRANSFER_TERMINAL_TTL + Duration::from_secs(1)));
+        assert!(store.get("t1").is_none());
     }
 }
 

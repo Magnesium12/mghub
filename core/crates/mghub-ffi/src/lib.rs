@@ -414,7 +414,7 @@ impl From<&OpenUrlView> for OpenUrlInfo {
 }
 
 /// Complete UI state snapshot.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, Default, uniffi::Record)]
 pub struct HubState {
     pub self_id: String,
     pub self_name: String,
@@ -579,22 +579,31 @@ impl MghubNode {
     }
 
     /// Latest state snapshot (also pushed to the listener after changes).
+    /// Returns an empty snapshot if the node has been shut down.
     pub fn state(&self) -> HubState {
-        let node = self.require_node();
-        HubState::from(&node.state())
+        match self.require_node() {
+            Ok(node) => HubState::from(&node.state()),
+            Err(_) => HubState::default(),
+        }
     }
 
     /// Install (or replace) the state listener. The current state is delivered
-    /// immediately, then every change is pushed as a fresh snapshot.
+    /// immediately, then every change is pushed as a fresh snapshot. Does
+    /// nothing if the node has been shut down.
     pub fn set_listener(&self, listener: Arc<dyn StateListener>) {
-        let node = self.require_node();
+        let Ok(node) = self.require_node() else {
+            return;
+        };
+        let Some(runtime) = self.runtime() else {
+            return;
+        };
         let mut rx = node.subscribe();
 
         // Deliver the current state synchronously so the UI starts populated.
         let current = rx.borrow_and_update().clone();
         listener.on_state(HubState::from(&current));
 
-        let task = self.runtime().spawn(async move {
+        let task = runtime.spawn(async move {
             loop {
                 if rx.changed().await.is_err() {
                     break;
@@ -619,29 +628,33 @@ impl MghubNode {
     /// Start hosting a pairing session; returns the `mghub://pair?...` URI to
     /// show as a QR code. The session is valid for 60 seconds.
     pub async fn begin_pairing(&self) -> Result<String, MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.begin_pairing().await?)
     }
 
     /// Cancel the active host/join pairing interaction.
     pub fn cancel_pairing(&self) {
-        self.require_node().cancel_pairing();
+        if let Ok(node) = self.require_node() {
+            node.cancel_pairing();
+        }
     }
 
     /// Answer the current pairing prompt (accept/reject or confirm code).
     pub fn confirm_pairing(&self, accept: bool) {
-        self.require_node().confirm_pairing(accept);
+        if let Ok(node) = self.require_node() {
+            node.confirm_pairing(accept);
+        }
     }
 
     /// Join a host from a scanned or pasted pairing URI.
     pub async fn pair_with_payload(&self, payload: String) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.pair_with_payload(&payload).await?)
     }
 
     /// Join a host by address (`host:port`), requiring code confirmation.
     pub async fn pair_manual(&self, addr: String) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.pair_manual(&addr).await?)
     }
 
@@ -650,7 +663,7 @@ impl MghubNode {
     /// Offer a local file (`path`) to a paired, online device. Returns the new
     /// transfer id; follow the `transfers` list in state for progress/result.
     pub async fn send_file(&self, device_id: String, path: String) -> Result<String, MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node
             .send_file(&device_id, std::path::Path::new(&path))
             .await?)
@@ -665,7 +678,7 @@ impl MghubNode {
         accept: bool,
         save_dir: Option<String>,
     ) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node
             .respond_transfer(&transfer_id, accept, save_dir.map(Into::into))
             .await?)
@@ -673,7 +686,9 @@ impl MghubNode {
 
     /// Cancel a pending or active transfer and notify the peer.
     pub fn cancel_transfer(&self, transfer_id: String) {
-        self.require_node().cancel_transfer(&transfer_id);
+        if let Ok(node) = self.require_node() {
+            node.cancel_transfer(&transfer_id);
+        }
     }
 
     // ----- audio / screen streams -----------------------------------------
@@ -681,8 +696,9 @@ impl MghubNode {
     /// Install (or replace) the platform media listener that plays decoded
     /// audio and consumes received screen frames.
     pub fn set_media_listener(&self, listener: Arc<dyn MediaListener>) {
-        self.require_node()
-            .set_media_listener(Arc::new(FfiMediaListener(listener)));
+        if let Ok(node) = self.require_node() {
+            node.set_media_listener(Arc::new(FfiMediaListener(listener)));
+        }
     }
 
     /// Request a one-way audio or screen stream to a paired online device.
@@ -696,7 +712,7 @@ impl MghubNode {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<String, MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         let core_kind = match kind {
             StreamKind::Audio => mghub_core::protocol::StreamKind::Audio,
             StreamKind::Video => mghub_core::protocol::StreamKind::Video,
@@ -715,12 +731,14 @@ impl MghubNode {
 
     /// Stop a pending or active stream and notify the peer.
     pub fn stop_stream(&self, stream_id: String) {
-        self.require_node().stop_stream(&stream_id);
+        if let Ok(node) = self.require_node() {
+            node.stop_stream(&stream_id);
+        }
     }
 
     /// Queue captured PCM16 little-endian audio (48 kHz) for an outgoing stream.
     pub fn push_audio_frame(&self, stream_id: String, pcm: Vec<u8>) -> Result<(), MghubError> {
-        self.require_node()
+        self.require_node()?
             .send_media_frame(&stream_id, MediaFrame::Audio(pcm))?;
         Ok(())
     }
@@ -733,7 +751,7 @@ impl MghubNode {
         width: u32,
         height: u32,
     ) -> Result<(), MghubError> {
-        self.require_node().send_media_frame(
+        self.require_node()?.send_media_frame(
             &stream_id,
             MediaFrame::Video {
                 jpeg,
@@ -750,7 +768,7 @@ impl MghubNode {
     /// control connections accepted it; receivers enforce their own per-peer
     /// clipboard permission.
     pub async fn send_clipboard(&self, text: String) -> Result<u32, MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.send_clipboard(&text).await? as u32)
     }
 
@@ -760,7 +778,7 @@ impl MghubNode {
         device_id: String,
         enabled: bool,
     ) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.set_clipboard_enabled(&device_id, enabled).await?)
     }
 
@@ -775,7 +793,7 @@ impl MghubNode {
         title: String,
         body: String,
     ) -> Result<u32, MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node
             .send_notification(&app, &app_name, &title, &body)
             .await? as u32)
@@ -787,7 +805,7 @@ impl MghubNode {
         app: String,
         blocked: bool,
     ) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.set_notification_app_blocked(&app, blocked).await?)
     }
 
@@ -799,36 +817,38 @@ impl MghubNode {
         device_id: String,
         pin: Option<String>,
     ) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.send_lock(&device_id, pin.as_deref()).await?)
     }
 
     /// Approve or decline a remote lock waiting for local confirmation.
     pub fn respond_lock_request(&self, accept: bool) {
-        self.require_node().respond_lock_request(accept);
+        if let Ok(node) = self.require_node() {
+            node.respond_lock_request(accept);
+        }
     }
 
     /// Configure the optional PIN required for incoming remote lock commands.
     pub async fn set_lock_pin(&self, pin: Option<String>) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.set_lock_pin(pin.as_deref()).await?)
     }
 
     /// Require local confirmation before executing incoming remote lock.
     pub async fn set_lock_requires_confirmation(&self, enabled: bool) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.set_lock_requires_confirmation(enabled).await?)
     }
 
     /// Ask a paired online device to ring / show a full-screen alert.
     pub async fn send_find(&self, device_id: String) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.send_find(&device_id).await?)
     }
 
     /// Ask a paired online device to open an HTTP(S) URL.
     pub async fn send_url(&self, device_id: String, url: String) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.send_url(&device_id, &url).await?)
     }
 
@@ -839,7 +859,7 @@ impl MghubNode {
         charging: bool,
         network: Option<String>,
     ) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node
             .set_local_status(Some(DeviceStatus {
                 battery_percent,
@@ -856,7 +876,7 @@ impl MghubNode {
         permission: u32,
         enabled: bool,
     ) -> Result<(), MghubError> {
-        let node = self.require_node();
+        let node = self.require_node()?;
         Ok(node.set_permission(&device_id, permission, enabled).await?)
     }
 
@@ -864,21 +884,28 @@ impl MghubNode {
 
     /// Forget a paired device and close its connection.
     pub fn forget_device(&self, device_id: String) {
-        self.require_node().forget_device(&device_id);
+        if let Ok(node) = self.require_node() {
+            node.forget_device(&device_id);
+        }
     }
 
     /// Dismiss the transient notice.
     pub fn clear_notice(&self) {
-        self.require_node().clear_notice();
+        if let Ok(node) = self.require_node() {
+            node.clear_notice();
+        }
     }
 
     /// Stop the node, close connections and shut discovery down.
     pub async fn shutdown(&self) {
+        let Some(runtime) = self.runtime() else {
+            return;
+        };
         let Some(node) = self.node.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        self.runtime().spawn(async move {
+        runtime.spawn(async move {
             node.shutdown().await;
             let _ = done_tx.send(());
         });
@@ -896,16 +923,18 @@ impl MghubNode {
 }
 
 impl MghubNode {
-    fn runtime(&self) -> &Runtime {
-        self.runtime.as_ref().expect("mghub runtime already stopped")
+    fn runtime(&self) -> Option<&Runtime> {
+        self.runtime.as_ref()
     }
 
-    fn require_node(&self) -> Arc<Node> {
+    fn require_node(&self) -> Result<Arc<Node>, MghubError> {
         self.node
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .expect("mghub node already shut down")
+            .ok_or_else(|| MghubError::Failure {
+                message: "mghub node is shut down".into(),
+            })
     }
 }
 

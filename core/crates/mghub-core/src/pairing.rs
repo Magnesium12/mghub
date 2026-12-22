@@ -8,8 +8,9 @@
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use sha2::{Digest as _, Sha256};
 
+use crate::config::pairing as cfg;
 use crate::error::{Error, Result};
-use crate::util::{b64_decode, b64_encode};
+use crate::util::{b64_decode, b64_encode, validate_device_id, validate_device_name};
 
 const URI_PREFIX: &str = "mghub://pair?";
 const SAS_DOMAIN: &[u8] = b"mghub-sas-v1";
@@ -45,8 +46,11 @@ impl PairingPayload {
 
     /// Parse and validate a pairing URI.
     pub fn parse(uri: &str) -> Result<Self> {
-        let query = uri
-            .trim()
+        let trimmed = uri.trim();
+        if trimmed.len() > cfg::MAX_URI_LEN {
+            return Err(Error::Pairing("pairing code is too long".into()));
+        }
+        let query = trimmed
             .strip_prefix(URI_PREFIX)
             .ok_or_else(|| Error::Pairing("not an mghub pairing code".into()))?;
 
@@ -91,22 +95,52 @@ impl PairingPayload {
         if b64_decode(&pin)?.len() != 32 {
             return Err(Error::Pairing("public key has the wrong length".into()));
         }
-        if b64_decode(&nonce)?.len() != 32 {
-            return Err(Error::Pairing("nonce has the wrong length".into()));
-        }
-        if device_id.is_empty() || device_id.len() > 64 {
-            return Err(Error::Pairing("invalid device id".into()));
+        validate_nonce(&nonce).map_err(|_| Error::Pairing("nonce has the wrong length".into()))?;
+        validate_device_id(&device_id).map_err(|_| Error::Pairing("invalid device id".into()))?;
+        let name = name.unwrap_or_else(|| "Device".into());
+        validate_device_name(&name).map_err(|_| Error::Pairing("invalid device name".into()))?;
+        let host = host.filter(|h| !h.is_empty());
+        if let Some(host) = &host {
+            validate_host(host)
+                .map_err(|_| Error::Pairing("invalid host in pairing code".into()))?;
         }
 
         Ok(Self {
             device_id,
             pin,
             nonce,
-            host: host.filter(|h| !h.is_empty()),
+            host,
             port: port.ok_or_else(|| Error::Pairing("missing port".into()))?,
-            name: name.unwrap_or_else(|| "Device".into()),
+            name,
         })
     }
+}
+
+/// Validate a peer-supplied host before DNS resolution or dialing.
+pub fn validate_host(host: &str) -> Result<()> {
+    let host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    if host.is_empty()
+        || host.len() > cfg::MAX_HOST_LEN
+        || !host.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '-' | '_' | ':' | '%')
+        })
+    {
+        return Err(Error::InvalidInput("invalid host".into()));
+    }
+    Ok(())
+}
+
+/// Validate a pairing nonce (base64url encoding of exactly 32 bytes).
+pub fn validate_nonce(nonce: &str) -> Result<()> {
+    if b64_decode(nonce)?.len() != 32 {
+        return Err(Error::Pairing("nonce has the wrong length".into()));
+    }
+    Ok(())
 }
 
 /// Derive the 6-digit short authentication string shown on both devices.
@@ -177,5 +211,39 @@ mod tests {
     fn rejects_garbage() {
         assert!(PairingPayload::parse("https://example.com").is_err());
         assert!(PairingPayload::parse("mghub://pair?v=9&id=x&pk=y&n=z&port=1").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_payload_fields() {
+        let base = PairingPayload {
+            device_id: "a".repeat(32),
+            pin: b64_encode(&[7u8; 32]),
+            nonce: new_nonce(),
+            host: Some("192.168.1.20".into()),
+            port: 41234,
+            name: "Phone".into(),
+        };
+        let mut bad_name = base.clone();
+        bad_name.name = "bad\nname".into();
+        assert!(PairingPayload::parse(&bad_name.to_uri()).is_err());
+
+        let mut bad_id = base.clone();
+        bad_id.device_id = "id/../../x".into();
+        assert!(PairingPayload::parse(&bad_id.to_uri()).is_err());
+
+        let mut bad_host = base.clone();
+        bad_host.host = Some("evil host/path".into());
+        assert!(PairingPayload::parse(&bad_host.to_uri()).is_err());
+
+        let mut long_host = base.clone();
+        long_host.host = Some("a".repeat(cfg::MAX_HOST_LEN + 1));
+        assert!(PairingPayload::parse(&long_host.to_uri()).is_err());
+
+        let long_uri = format!("mghub://pair?pad={}", "a".repeat(cfg::MAX_URI_LEN));
+        assert!(PairingPayload::parse(&long_uri).is_err());
+
+        let mut bad_nonce = base;
+        bad_nonce.nonce = b64_encode(&[1u8; 8]);
+        assert!(PairingPayload::parse(&bad_nonce.to_uri()).is_err());
     }
 }

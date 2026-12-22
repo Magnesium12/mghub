@@ -23,8 +23,8 @@ mod store;
 mod stream;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -249,21 +249,33 @@ impl Supervisor {
             .get_by_id(peer_id)
             .map(|record| record.permissions)
             .unwrap_or(0);
-        if permissions & PERM_FILES == 0 {
-            return Some("peer lacks file permission");
+        validate_offer(
+            offer,
+            permissions,
+            self.transfers.contains(&offer.transfer_id),
+            self.transfers.pending_count(),
+            self.transfers.pending_count_for_peer(peer_id),
+        )
+    }
+
+    /// Expire unanswered offers so a peer cannot leave pending entries in the
+    /// table forever. Incoming offers are declined on the wire as well.
+    pub(super) fn expire_pending_transfers(&mut self, now: Instant) -> bool {
+        let expired = self.transfers.expire_pending(now);
+        if expired.is_empty() {
+            return false;
         }
-        if let Err(e) = transfer::validate_transfer_id(&offer.transfer_id) {
-            tracing::debug!("invalid transfer id from {peer_id}: {e}");
-            return Some("invalid transfer id");
+        for offer in expired {
+            if offer.incoming {
+                if let Some(tx) = self.trusted.get(&offer.peer_id).map(|c| c.tx.clone()) {
+                    let _ = tx.try_send(Message::TransferResponse(TransferResponse {
+                        transfer_id: offer.id,
+                        accepted: false,
+                    }));
+                }
+            }
         }
-        if self.transfers.contains(&offer.transfer_id) {
-            return Some("duplicate transfer id");
-        }
-        if let Err(e) = transfer::validate_file_name(&offer.file_name) {
-            tracing::debug!("invalid file name from {peer_id}: {e}");
-            return Some("invalid file name");
-        }
-        None
+        true
     }
 
     pub(super) fn on_transfer_response(&mut self, peer_id: &str, response: TransferResponse) {
@@ -455,6 +467,18 @@ impl Supervisor {
         save_dir: Option<PathBuf>,
     ) -> Result<()> {
         let final_path = self.receive_destination(save_dir, &pending.file_name)?;
+        let space_dir = final_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Err(error) = transfer::ensure_free_space(space_dir, pending.file_size) {
+            let _ = control_tx.try_send(Message::TransferResponse(TransferResponse {
+                transfer_id: pending.id.clone(),
+                accepted: false,
+            }));
+            self.fail_transfer(&pending.id, error.to_string());
+            return Err(error);
+        }
 
         // Install the hand-off slot and receive task BEFORE acknowledging, so
         // the sender's data connection can never arrive before we can accept it.
@@ -530,6 +554,42 @@ impl Supervisor {
     }
 }
 
+/// Validate a peer offer against limits and the peer's current permissions.
+/// Every failure path returns a short reason for logs; the wire response is
+/// just `accepted: false`.
+fn validate_offer(
+    offer: &TransferOffer,
+    permissions: u32,
+    duplicate: bool,
+    pending_total: usize,
+    pending_for_peer: usize,
+) -> Option<&'static str> {
+    if permissions & PERM_FILES == 0 {
+        return Some("peer lacks file permission");
+    }
+    if let Err(e) = transfer::validate_transfer_id(&offer.transfer_id) {
+        tracing::debug!("invalid transfer id: {e}");
+        return Some("invalid transfer id");
+    }
+    if duplicate {
+        return Some("duplicate transfer id");
+    }
+    if let Err(e) = transfer::validate_file_name(&offer.file_name) {
+        tracing::debug!("invalid file name: {e}");
+        return Some("invalid file name");
+    }
+    if transfer::validate_file_size(offer.file_size).is_err() {
+        return Some("file too large");
+    }
+    if pending_for_peer >= cfg::MAX_PENDING_OFFERS_PER_PEER {
+        return Some("too many pending offers from peer");
+    }
+    if pending_total >= cfg::MAX_PENDING_OFFERS {
+        return Some("too many pending offers");
+    }
+    None
+}
+
 /// Data-connection address for a peer. Prefer the advertised listen port; the
 /// fallback only exists for old peers that did not send one.
 fn data_addr(control: &TrustedConn) -> SocketAddr {
@@ -539,5 +599,39 @@ fn data_addr(control: &TrustedConn) -> SocketAddr {
         control.addr.port()
     };
     SocketAddr::new(control.addr.ip(), port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(file_size: u64) -> TransferOffer {
+        TransferOffer {
+            transfer_id: "transfer-1".into(),
+            file_name: "file.bin".into(),
+            file_size,
+        }
+    }
+
+    #[test]
+    fn validate_offer_rejects_oversize_and_excess_pending() {
+        assert!(validate_offer(&offer(10), PERM_FILES, false, 0, 0).is_none());
+        assert_eq!(
+            validate_offer(&offer(cfg::MAX_FILE_SIZE + 1), PERM_FILES, false, 0, 0),
+            Some("file too large")
+        );
+        assert_eq!(
+            validate_offer(&offer(10), PERM_FILES, false, 0, cfg::MAX_PENDING_OFFERS_PER_PEER),
+            Some("too many pending offers from peer")
+        );
+        assert_eq!(
+            validate_offer(&offer(10), PERM_FILES, false, cfg::MAX_PENDING_OFFERS, 0),
+            Some("too many pending offers")
+        );
+        assert_eq!(
+            validate_offer(&offer(10), 0, false, 0, 0),
+            Some("peer lacks file permission")
+        );
+    }
 }
 

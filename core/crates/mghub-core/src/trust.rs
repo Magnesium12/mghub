@@ -1,11 +1,15 @@
 //! Trust store: devices the user has paired with, plus their per-feature permissions.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::discovery as discovery_cfg;
 use crate::error::{Error, Result};
-use crate::util::{now_unix, read_json_if_exists, write_atomic};
+use crate::util::{
+    now_unix, read_json_if_exists, validate_device_id, validate_device_name, write_atomic,
+};
 
 // Feature permission bits. Capabilities a peer may use on this device are
 // decided per feature; the defaults enable the everyday features and leave
@@ -45,6 +49,10 @@ pub struct TrustedDevice {
     pub pin: String,
     pub permissions: u32,
     pub paired_at: u64,
+    /// Addresses this device previously authenticated from, used to gate
+    /// automatic discovery-triggered redials.
+    #[serde(default)]
+    pub known_addrs: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -84,14 +92,67 @@ impl TrustStore {
         self.devices.iter().find(|d| d.pin == pin)
     }
 
-    /// Add or replace a device. A device id or pin can only be trusted once;
-    /// re-pairing replaces the previous record.
+    /// Add a device after validating its id and name.
+    ///
+    /// Existing ids and pins are never silently replaced: a different key
+    /// claiming a trusted device id (or reusing its pin under another id) is
+    /// rejected. Users must explicitly forget a device before pairing it again.
     pub fn insert(&mut self, device: TrustedDevice) -> Result<()> {
-        self.devices
-            .retain(|d| d.id != device.id && d.pin != device.pin);
+        validate_device_id(&device.id)?;
+        validate_device_name(&device.name)?;
+        if let Some(existing) = self.devices.iter().find(|d| d.id == device.id) {
+            if existing.pin != device.pin {
+                return Err(Error::InvalidInput(
+                    "a different device with this id is already paired".into(),
+                ));
+            }
+        }
+        if self
+            .devices
+            .iter()
+            .any(|d| d.pin == device.pin && d.id != device.id)
+        {
+            return Err(Error::InvalidInput(
+                "this device key is already paired under another id".into(),
+            ));
+        }
+        self.devices.retain(|d| d.id != device.id);
         self.devices.push(device);
         self.devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.save()
+    }
+
+    /// Whether `addr` is an address this device previously connected from.
+    pub fn is_known_address(&self, id: &str, addr: SocketAddr) -> bool {
+        self.get_by_id(id).is_some_and(|device| {
+            device
+                .known_addrs
+                .iter()
+                .any(|known| known.parse::<SocketAddr>().ok() == Some(addr))
+        })
+    }
+
+    /// Remember an authenticated address for a paired device (bounded, most
+    /// recent last), persisting it for automatic reconnection. Returns whether
+    /// the stored address list changed.
+    pub fn remember_address(&mut self, id: &str, addr: SocketAddr) -> Result<bool> {
+        let Some(device) = self.devices.iter_mut().find(|d| d.id == id) else {
+            return Ok(false);
+        };
+        if device
+            .known_addrs
+            .iter()
+            .any(|known| known.parse::<SocketAddr>().ok() == Some(addr))
+        {
+            return Ok(false);
+        }
+        device.known_addrs.push(addr.to_string());
+        if device.known_addrs.len() > discovery_cfg::MAX_KNOWN_ADDRS_PER_PEER {
+            let excess = device.known_addrs.len() - discovery_cfg::MAX_KNOWN_ADDRS_PER_PEER;
+            device.known_addrs.drain(..excess);
+        }
+        self.save()?;
+        Ok(true)
     }
 
     /// Grant or revoke one feature permission for a paired device. Returns
@@ -143,6 +204,7 @@ impl TrustedDevice {
             pin,
             permissions: PERM_DEFAULT,
             paired_at: now_unix(),
+            known_addrs: Vec::new(),
         }
     }
 }
@@ -174,6 +236,63 @@ mod tests {
             0
         );
         assert!(store.set_permission("missing", PERM_CLIPBOARD, true).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_or_replacement_devices() {
+        let dir = std::env::temp_dir().join(format!("mghub-trust-{}", random_device_id()));
+        let path = dir.join("trust.json");
+        let mut store = TrustStore::load(&path).unwrap();
+        store
+            .insert(TrustedDevice::new("peer1".into(), "Phone".into(), "pin1".into()))
+            .unwrap();
+        // Same id with a different key must not silently replace the record.
+        assert!(store
+            .insert(TrustedDevice::new("peer1".into(), "Attacker".into(), "pin2".into()))
+            .is_err());
+        assert_eq!(store.get_by_id("peer1").unwrap().pin, "pin1");
+        // Same key under another id must not replace the record either.
+        assert!(store
+            .insert(TrustedDevice::new("peer2".into(), "Phone".into(), "pin1".into()))
+            .is_err());
+        // Invalid ids and names are rejected before persistence.
+        assert!(store
+            .insert(TrustedDevice::new("bad id".into(), "Phone".into(), "pin3".into()))
+            .is_err());
+        assert!(store
+            .insert(TrustedDevice::new("peer3".into(), "bad\nname".into(), "pin3".into()))
+            .is_err());
+        assert_eq!(store.list().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remembers_bounded_known_addresses() {
+        let dir = std::env::temp_dir().join(format!("mghub-trust-{}", random_device_id()));
+        let path = dir.join("trust.json");
+        let mut store = TrustStore::load(&path).unwrap();
+        store
+            .insert(TrustedDevice::new("peer1".into(), "Phone".into(), "pin1".into()))
+            .unwrap();
+        let first: SocketAddr = "192.168.1.2:45870".parse().unwrap();
+        assert!(!store.is_known_address("peer1", first));
+        assert!(store.remember_address("peer1", first).unwrap());
+        assert!(!store.remember_address("peer1", first).unwrap());
+        assert!(store.is_known_address("peer1", first));
+        assert!(!store.is_known_address("peer1", "192.168.1.3:45870".parse().unwrap()));
+        for n in 0..10u16 {
+            let addr = format!("192.168.1.{}:45870", n + 10).parse().unwrap();
+            store.remember_address("peer1", addr).unwrap();
+        }
+        let reloaded = TrustStore::load(&path).unwrap();
+        assert_eq!(
+            reloaded.get_by_id("peer1").unwrap().known_addrs.len(),
+            discovery_cfg::MAX_KNOWN_ADDRS_PER_PEER
+        );
+        // The oldest entries were evicted; the latest one is still known.
+        assert!(!reloaded.is_known_address("peer1", first));
+        assert!(reloaded.is_known_address("peer1", "192.168.1.19:45870".parse().unwrap()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

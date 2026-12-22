@@ -24,6 +24,51 @@ use crate::streaming::{
     AudioEncoder, JitterBuffer, JitterPop, MediaDispatch, MediaFrame, AUDIO_MAX_BUFFERED_PACKETS,
     AUDIO_PREFILL_PACKETS, AUDIO_PREFILL_WAIT_MS, OPUS_FRAME_MS, OPUS_SAMPLE_RATE,
 };
+
+/// Fixed-window receive budget for one media stream, bounding packet/frame
+/// counts and payload bytes accepted from a peer.
+struct ReceiveBudget {
+    window_start: Instant,
+    window: Duration,
+    frames: usize,
+    bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+}
+
+impl ReceiveBudget {
+    fn new(
+        window: Duration,
+        max_frames: usize,
+        max_bytes: usize,
+        now: Instant,
+    ) -> Self {
+        Self {
+            window_start: now,
+            window,
+            frames: 0,
+            bytes: 0,
+            max_frames,
+            max_bytes,
+        }
+    }
+
+    fn allow(&mut self, now: Instant, bytes: usize) -> bool {
+        if now.duration_since(self.window_start) >= self.window {
+            self.window_start = now;
+            self.frames = 0;
+            self.bytes = 0;
+        }
+        if self.frames >= self.max_frames
+            || self.bytes.saturating_add(bytes) > self.max_bytes
+        {
+            return false;
+        }
+        self.frames += 1;
+        self.bytes += bytes;
+        true
+    }
+}
 use crate::transport::{self, SecureConnection};
 
 /// Sender task: dial the peer, claim the stream with `StreamOpen`, then encode
@@ -151,9 +196,24 @@ async fn receive_audio(
     let (packet_tx, mut packet_rx) =
         mpsc::channel::<Result<(u32, Vec<u8>)>>(cfg::PACKET_CHANNEL_CAPACITY);
     let reader = tokio::spawn(async move {
+        let mut budget = ReceiveBudget::new(
+            cfg::RECEIVE_RATE_WINDOW,
+            cfg::MAX_RECEIVE_AUDIO_PACKETS_PER_WINDOW,
+            cfg::MAX_RECEIVE_AUDIO_BYTES_PER_WINDOW,
+            Instant::now(),
+        );
         loop {
             match read_audio_with_timeout(&mut conn, cfg::IDLE_TIMEOUT).await {
                 Ok(packet) => {
+                    let bytes = cfg::AUDIO_HEADER_BYTES + packet.1.len();
+                    if !budget.allow(Instant::now(), bytes) {
+                        let _ = packet_tx
+                            .send(Err(Error::Protocol(
+                                "audio stream exceeded receive rate limit".into(),
+                            )))
+                            .await;
+                        break;
+                    }
                     if packet_tx.send(Ok(packet)).await.is_err() {
                         break;
                     }
@@ -172,20 +232,29 @@ async fn receive_audio(
         tick.tick().await; // consume the immediate first tick
         let mut started = false;
         let mut first_packet_at: Option<Instant> = None;
+        let mut last_packet_at: Option<Instant> = None;
 
         loop {
             tokio::select! {
                 incoming = packet_rx.recv() => match incoming {
                     Some(Ok((seq, packet))) => {
+                        let now = Instant::now();
                         if first_packet_at.is_none() {
-                            first_packet_at = Some(Instant::now());
+                            first_packet_at = Some(now);
                         }
+                        last_packet_at = Some(now);
                         jitter.push(seq, packet);
                     }
                     Some(Err(Error::Closed)) | None => return Ok(()),
                     Some(Err(error)) => return Err(error),
                 },
                 _ = tick.tick() => {
+                    if started
+                        && last_packet_at
+                            .is_some_and(|at| at.elapsed() >= cfg::IDLE_TIMEOUT)
+                    {
+                        return Err(Error::Timeout);
+                    }
                     if !started && !jitter.is_empty() {
                         let waited = first_packet_at
                             .is_some_and(|at| at.elapsed() >= Duration::from_millis(AUDIO_PREFILL_WAIT_MS));
@@ -226,9 +295,21 @@ async fn receive_video_loop<R: AsyncRead + Unpin>(
     dispatch: &MediaDispatch,
     idle_limit: Duration,
 ) -> Result<()> {
+    let mut budget = ReceiveBudget::new(
+        cfg::RECEIVE_RATE_WINDOW,
+        cfg::MAX_RECEIVE_VIDEO_FRAMES_PER_WINDOW,
+        cfg::MAX_RECEIVE_VIDEO_BYTES_PER_WINDOW,
+        Instant::now(),
+    );
     loop {
         match read_video_with_timeout(reader, idle_limit).await {
             Ok((_seq, width, height, jpeg)) => {
+                let bytes = cfg::VIDEO_HEADER_BYTES + jpeg.len();
+                if !budget.allow(Instant::now(), bytes) {
+                    return Err(Error::Protocol(
+                        "video stream exceeded receive rate limit".into(),
+                    ));
+                }
                 dispatch.video_frame(stream_id, jpeg, width, height);
             }
             Err(Error::Closed) => return Ok(()),
@@ -306,6 +387,24 @@ mod tests {
         let dispatch = MediaDispatch::default();
         let idle = receive_video_loop(&mut reader, "s", &dispatch, cfg::IDLE_TIMEOUT).await;
         assert!(matches!(idle, Err(Error::Timeout)));
+    }
+
+    #[test]
+    fn receive_budget_enforces_window_frame_and_byte_limits() {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut frames = ReceiveBudget::new(Duration::from_secs(1), 2, 1000, start);
+        assert!(frames.allow(start, 10));
+        assert!(frames.allow(start, 10));
+        assert!(!frames.allow(start, 10));
+        assert!(frames.allow(start + Duration::from_secs(1), 10));
+
+        let mut bytes = ReceiveBudget::new(Duration::from_secs(1), 100, 20, start);
+        assert!(bytes.allow(start, 15));
+        assert!(!bytes.allow(start, 6));
+        assert!(bytes.allow(start, 5));
+        assert!(!bytes.allow(start, 1));
+        assert!(bytes.allow(start + Duration::from_secs(1), 20));
     }
 
     #[tokio::test(start_paused = true)]

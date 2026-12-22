@@ -37,8 +37,8 @@
 //! - [`MediaSinks`] - Map of stream IDs to bounded capture frame channels
 //! - [`MediaListener`] - Platform adapter callbacks for incoming frames
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 
 use opus_rs::{Application, OpusDecoder, OpusEncoder};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -459,8 +459,9 @@ async fn read_exact_or_closed<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u
 
 /// Decoded/encoded media handed from the core to a platform adapter.
 ///
-/// Callbacks run on Tokio worker threads: implementations must enqueue quickly
-/// and never block on UI or audio-device I/O.
+/// Callbacks run on a dedicated dispatcher thread fed by a bounded queue, so
+/// receive tasks never invoke platform code inline. Implementations should
+/// still return quickly and avoid blocking on UI or audio-device I/O.
 pub trait MediaListener: Send + Sync {
     /// A decoded 20 ms audio frame as interleaved PCM16 little-endian bytes.
     fn on_audio_frame(&self, stream_id: &str, pcm: Vec<u8>, sample_rate: u32, channels: u8);
@@ -468,33 +469,179 @@ pub trait MediaListener: Send + Sync {
     fn on_video_frame(&self, stream_id: &str, jpeg: Vec<u8>, width: u32, height: u32);
 }
 
-/// Thread-safe slot holding the active platform media listener.
-#[derive(Default)]
-pub struct MediaDispatch {
-    listener: RwLock<Option<Arc<dyn MediaListener>>>,
+enum PendingFrame {
+    Audio {
+        stream_id: String,
+        pcm: Vec<u8>,
+        sample_rate: u32,
+        channels: u8,
+    },
+    Video {
+        stream_id: String,
+        jpeg: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
 }
 
-impl MediaDispatch {
-    pub fn set_listener(&self, listener: Arc<dyn MediaListener>) {
-        *self.listener.write().unwrap_or_else(|e| e.into_inner()) = Some(listener);
-    }
-
-    fn current(&self) -> Option<Arc<dyn MediaListener>> {
-        self.listener
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn audio_frame(&self, stream_id: &str, pcm: Vec<u8>, sample_rate: u32, channels: u8) {
-        if let Some(listener) = self.current() {
-            listener.on_audio_frame(stream_id, pcm, sample_rate, channels);
+impl PendingFrame {
+    fn bytes(&self) -> usize {
+        match self {
+            PendingFrame::Audio { pcm, .. } => pcm.len(),
+            PendingFrame::Video { jpeg, .. } => jpeg.len(),
         }
     }
 
-    pub fn video_frame(&self, stream_id: &str, jpeg: Vec<u8>, width: u32, height: u32) {
-        if let Some(listener) = self.current() {
-            listener.on_video_frame(stream_id, jpeg, width, height);
+    fn deliver(self, listener: &dyn MediaListener) {
+        match self {
+            PendingFrame::Audio {
+                stream_id,
+                pcm,
+                sample_rate,
+                channels,
+            } => listener.on_audio_frame(&stream_id, pcm, sample_rate, channels),
+            PendingFrame::Video {
+                stream_id,
+                jpeg,
+                width,
+                height,
+            } => listener.on_video_frame(&stream_id, jpeg, width, height),
+        }
+    }
+}
+
+struct DispatchState {
+    listener: Option<Arc<dyn MediaListener>>,
+    queue: VecDeque<PendingFrame>,
+    queued_bytes: usize,
+    closed: bool,
+}
+
+struct DispatchInner {
+    state: Mutex<DispatchState>,
+    ready: Condvar,
+}
+
+/// Thread-safe slot holding the active platform media listener and a bounded
+/// queue that decouples media receive tasks from platform callbacks.
+pub struct MediaDispatch {
+    inner: Arc<DispatchInner>,
+}
+
+impl MediaDispatch {
+    pub fn new() -> Self {
+        let inner = Arc::new(DispatchInner {
+            state: Mutex::new(DispatchState {
+                listener: None,
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let worker = Arc::clone(&inner);
+        if let Err(error) = std::thread::Builder::new()
+            .name("mghub-media".into())
+            .spawn(move || dispatch_worker(worker))
+        {
+            tracing::warn!("failed to start media dispatch thread: {error}");
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+        }
+        Self { inner }
+    }
+
+    pub fn set_listener(&self, listener: Arc<dyn MediaListener>) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.listener = Some(listener);
+    }
+
+    fn enqueue(&self, frame: PendingFrame) -> bool {
+        let bytes = frame.bytes();
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.listener.is_none() {
+            return false;
+        }
+        if state.queue.len() >= cfg::MAX_QUEUED_FRAMES
+            || state.queued_bytes.saturating_add(bytes) > cfg::MAX_QUEUED_FRAME_BYTES
+        {
+            tracing::debug!("dropping inbound media frame: platform queue saturated");
+            return false;
+        }
+        state.queued_bytes += bytes;
+        state.queue.push_back(frame);
+        self.inner.ready.notify_one();
+        true
+    }
+
+    /// Queue one decoded audio frame for the platform listener. Returns false
+    /// when there is no listener or the bounded queue is saturated.
+    pub fn audio_frame(
+        &self,
+        stream_id: &str,
+        pcm: Vec<u8>,
+        sample_rate: u32,
+        channels: u8,
+    ) -> bool {
+        self.enqueue(PendingFrame::Audio {
+            stream_id: stream_id.to_string(),
+            pcm,
+            sample_rate,
+            channels,
+        })
+    }
+
+    /// Queue one screen frame for the platform listener. Returns false when
+    /// there is no listener or the bounded queue is saturated.
+    pub fn video_frame(
+        &self,
+        stream_id: &str,
+        jpeg: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.enqueue(PendingFrame::Video {
+            stream_id: stream_id.to_string(),
+            jpeg,
+            width,
+            height,
+        })
+    }
+}
+
+impl Default for MediaDispatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MediaDispatch {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.queue.clear();
+        state.queued_bytes = 0;
+        self.inner.ready.notify_all();
+    }
+}
+
+fn dispatch_worker(inner: Arc<DispatchInner>) {
+    loop {
+        let (frame, listener) = {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.closed {
+                    return;
+                }
+                if let Some(frame) = state.queue.pop_front() {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(frame.bytes());
+                    break (frame, state.listener.clone());
+                }
+                state = inner.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if let Some(listener) = listener {
+            frame.deliver(listener.as_ref());
         }
     }
 }
@@ -725,8 +872,18 @@ mod tests {
             video: Mutex::new(Vec::new()),
         });
         dispatch.set_listener(recorder.clone());
-        dispatch.audio_frame("s", vec![7], OPUS_SAMPLE_RATE, 2);
-        dispatch.video_frame("v", vec![0xff, 0xd8], 320, 240);
+        assert!(dispatch.audio_frame("s", vec![7], OPUS_SAMPLE_RATE, 2));
+        assert!(dispatch.video_frame("v", vec![0xff, 0xd8], 320, 240));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if recorder.audio.lock().unwrap().len() == 1
+                && recorder.video.lock().unwrap().len() == 1
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "media not dispatched");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let audio = recorder.audio.lock().unwrap();
         assert_eq!(audio.len(), 1);
         assert_eq!(audio[0].0, "s");
@@ -737,6 +894,65 @@ mod tests {
         assert_eq!(video.len(), 1);
         assert_eq!(video[0].1, vec![0xff, 0xd8]);
         assert_eq!((video[0].2, video[0].3), (320, 240));
+        drop(audio);
+        drop(video);
+
+        // A blocked platform callback fills the queue; further frames are
+        // bounded by count/bytes and dropped instead of blocking the receiver.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        struct BlockingListener {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            entered: std::sync::mpsc::Sender<()>,
+        }
+        impl MediaListener for BlockingListener {
+            fn on_audio_frame(
+                &self,
+                _stream_id: &str,
+                _pcm: Vec<u8>,
+                _sample_rate: u32,
+                _channels: u8,
+            ) {
+            }
+            fn on_video_frame(
+                &self,
+                _stream_id: &str,
+                _jpeg: Vec<u8>,
+                _width: u32,
+                _height: u32,
+            ) {
+                let _ = self.entered.send(());
+                let (lock, cv) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+        }
+        let blocked = MediaDispatch::new();
+        blocked.set_listener(Arc::new(BlockingListener {
+            gate: gate.clone(),
+            entered: entered_tx,
+        }));
+        assert!(blocked.video_frame("v", vec![1u8; 1024], 64, 64));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("listener callback did not start");
+        let mut accepted = 0;
+        let mut dropped = false;
+        for _ in 0..cfg::MAX_QUEUED_FRAMES + 8 {
+            let frame = vec![2u8; 1024];
+            if blocked.video_frame("v", frame, 64, 64) {
+                accepted += 1;
+            } else {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(accepted > 0);
+        assert!(dropped, "queue should reject frames once saturated");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
     }
 
     #[test]

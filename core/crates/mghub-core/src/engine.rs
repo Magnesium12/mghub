@@ -52,12 +52,15 @@ use self::file_transfer::{TransferOutcome, TransferStore};
 use self::notifications::NotificationState;
 use self::status::StatusState;
 use self::streaming::{StreamOutcome, StreamStore};
+use crate::config::discovery as discovery_cfg;
 use crate::config::engine as engine_cfg;
 use crate::config::stream as stream_cfg;
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::error::{Error, Result};
 use crate::identity::DeviceIdentity;
-use crate::pairing::{derive_sas, new_nonce, PairingPayload};
+use crate::pairing::{
+    derive_sas, new_nonce, validate_host, validate_nonce, PairingPayload,
+};
 use crate::protocol::{
     read_message, read_message_with_len, write_message, Hello, Message, PairChallenge, PairRequest,
     StreamKind, PROTOCOL_VERSION,
@@ -67,7 +70,10 @@ use crate::state::{DeviceStatus, DeviceView, NodeState, PairingUi, StreamStatus}
 use crate::streaming::{MediaDispatch, MediaFrame, MediaListener, MediaSinks};
 use crate::transport::{self, SecureConnection};
 use crate::trust::{TrustStore, TrustedDevice, PERM_ALL};
-use crate::util::now_unix;
+use crate::util::{
+    b64_decode, is_auto_dial_addr, now_unix, sanitize_display_name, validate_device_id,
+    validate_device_name,
+};
 
 /// How long a host waits for a joiner after showing its code.
 const PAIRING_WINDOW: Duration = engine_cfg::PAIRING_WINDOW;
@@ -514,6 +520,7 @@ struct DiscoveredPeer {
     pin: String,
     addr: IpAddr,
     port: u16,
+    seen_at: Instant,
 }
 
 struct HostSession {
@@ -563,7 +570,7 @@ impl Node {
                 .iter()
                 .map(|d| DeviceView {
                     id: d.id.clone(),
-                    name: d.name.clone(),
+                    name: sanitize_display_name(&d.name),
                     pin: d.pin.clone(),
                     online: false,
                     address: None,
@@ -653,6 +660,7 @@ impl Node {
             active_join_conn: None,
             notice: None,
             dial_attempts: HashMap::new(),
+            dial_attempts_by_ip: HashMap::new(),
             inbound_gate,
             discovery,
             tick_count: 0,
@@ -1419,6 +1427,8 @@ struct Supervisor {
     notice: Option<(String, Instant)>,
     /// Last automatic dial time per device id (throttles redials).
     dial_attempts: HashMap<String, Instant>,
+    /// Last automatic dial time per destination IP (caps discovery-triggered dials).
+    dial_attempts_by_ip: HashMap<IpAddr, Instant>,
     /// Shared inbound admission control enforced by the accept loop.
     inbound_gate: Arc<InboundGate>,
     discovery: Option<Discovery>,
@@ -1481,7 +1491,9 @@ impl Supervisor {
                 let discovered = self.discovered.get(&d.id);
                 DeviceView {
                     id: d.id.clone(),
-                    name: conn.map(|c| c.name.clone()).unwrap_or_else(|| d.name.clone()),
+                    name: sanitize_display_name(
+                        conn.map(|c| c.name.as_str()).unwrap_or(d.name.as_str()),
+                    ),
                     pin: d.pin.clone(),
                     online: conn.is_some(),
                     address: conn
@@ -1501,7 +1513,7 @@ impl Supervisor {
             .filter(|p| self.trust.get_by_id(&p.device_id).is_none())
             .map(|p| DeviceView {
                 id: p.device_id.clone(),
-                name: p.name.clone(),
+                name: sanitize_display_name(&p.name),
                 pin: p.pin.clone(),
                 online: true,
                 address: Some(p.addr.to_string()),
@@ -1550,7 +1562,7 @@ impl Supervisor {
                 {
                     return Some(PairingUi::Incoming {
                         peer_id: peer_id.clone(),
-                        peer_name: peer_name.clone(),
+                        peer_name: sanitize_display_name(peer_name),
                         code: code.clone(),
                     });
                 }
@@ -1678,7 +1690,7 @@ impl Supervisor {
             }
             Command::ConfirmPairing { accept } => self.confirm_pairing(accept),
             Command::PairWithPayload { payload, reply } => {
-                let result = self.start_pair_with_payload(&payload);
+                let result = self.start_pair_with_payload(&payload).await;
                 let _ = reply.send(result);
             }
             Command::PairManual { addr, reply } => {
@@ -1867,7 +1879,7 @@ impl Supervisor {
         self.active_host_conn = None;
     }
 
-    fn start_pair_with_payload(&mut self, payload_uri: &str) -> Result<()> {
+    async fn start_pair_with_payload(&mut self, payload_uri: &str) -> Result<()> {
         let payload = PairingPayload::parse(payload_uri)?;
         if payload.device_id == self.identity.device_id || payload.pin == self.identity.pin {
             return Err(Error::InvalidInput("cannot pair a device with itself".into()));
@@ -1887,7 +1899,22 @@ impl Supervisor {
                     )
                 })?,
         };
-        let addr = resolve_addr(&target.0, target.1)?;
+        validate_host(&target.0)?;
+        let host = target
+            .0
+            .trim()
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(target.0.trim());
+        let addr = timeout(
+            engine_cfg::RESOLVE_TIMEOUT,
+            tokio::net::lookup_host((host, target.1)),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| Error::InvalidInput(format!("invalid host {host:?}: {e}")))?
+        .next()
+        .ok_or_else(|| Error::InvalidInput(format!("cannot resolve {host:?}")))?;
         self.abort_pairing();
         self.notice = None;
         spawn_dial(
@@ -2311,7 +2338,12 @@ impl Supervisor {
     fn handle_pending_message(&mut self, mut conn: PendingConn, msg: Message) -> Option<PendingConn> {
         // Hello is expected first on every connection, in every pending state.
         if let Message::Hello(hello) = &msg {
-            if hello.proto > PROTOCOL_VERSION || hello.device_id == self.identity.device_id {
+            if hello.proto > PROTOCOL_VERSION
+                || hello.device_id == self.identity.device_id
+                || validate_device_id(&hello.device_id).is_err()
+                || validate_device_name(&hello.name).is_err()
+            {
+                tracing::debug!("conn {}: invalid Hello rejected", conn.id);
                 return None;
             }
             if conn.hello.is_none() {
@@ -2397,7 +2429,12 @@ impl Supervisor {
                     if peer_id.is_some() {
                         return Some(conn); // ignore duplicate challenges
                     }
-                    if challenge.device_id == self.identity.device_id {
+                    if challenge.device_id == self.identity.device_id
+                        || validate_device_id(&challenge.device_id).is_err()
+                        || validate_device_name(&challenge.name).is_err()
+                        || validate_nonce(&challenge.nonce).is_err()
+                    {
+                        tracing::debug!("conn {}: invalid PairChallenge rejected", conn.id);
                         return None;
                     }
                     // A QR payload pins the host's key and nonce: verify both.
@@ -2479,19 +2516,23 @@ impl Supervisor {
             tracing::debug!("conn {}: ignoring message before PairRequest", conn.id);
             return Some(conn);
         };
-        tracing::debug!(
-            "conn {}: PairRequest from {} (hello_seen={})",
-            conn.id,
-            request.name,
-            conn.hello.is_some()
-        );
         // The request must come after Hello and match it.
         let Some(hello) = &conn.hello else {
             return None;
         };
-        if request.device_id != hello.device_id {
+        if request.device_id != hello.device_id
+            || validate_device_id(&request.device_id).is_err()
+            || validate_device_name(&request.name).is_err()
+        {
+            tracing::debug!("conn {}: invalid PairRequest rejected", conn.id);
             return None;
         }
+        tracing::debug!(
+            "conn {}: PairRequest from {} (hello_seen={})",
+            conn.id,
+            sanitize_display_name(&request.name),
+            conn.hello.is_some()
+        );
         let Some(session) = &self.host_session else {
             return None;
         };
@@ -2576,6 +2617,35 @@ impl Supervisor {
                 if device_id == self.identity.device_id {
                     return;
                 }
+                if port == 0
+                    || validate_device_id(&device_id).is_err()
+                    || validate_device_name(&name).is_err()
+                    || !b64_decode(&pin).is_ok_and(|bytes| bytes.len() == 32)
+                {
+                    tracing::debug!("ignoring invalid discovery record");
+                    return;
+                }
+                if let Some(record) = self.trust.get_by_id(&device_id) {
+                    if record.pin != pin {
+                        tracing::debug!(
+                            "ignoring discovery record for trusted device {device_id}: pin mismatch"
+                        );
+                        return;
+                    }
+                }
+                let now = Instant::now();
+                if !self.discovered.contains_key(&device_id)
+                    && self.discovered.len() >= discovery_cfg::MAX_DISCOVERED_PEERS
+                {
+                    if let Some(oldest) = self
+                        .discovered
+                        .iter()
+                        .min_by_key(|(_, peer)| peer.seen_at)
+                        .map(|(id, _)| id.clone())
+                    {
+                        self.discovered.remove(&oldest);
+                    }
+                }
                 self.discovered.insert(
                     device_id.clone(),
                     DiscoveredPeer {
@@ -2584,6 +2654,7 @@ impl Supervisor {
                         pin,
                         addr,
                         port,
+                        seen_at: now,
                     },
                 );
                 self.publish();
@@ -2596,24 +2667,58 @@ impl Supervisor {
                 }
             }
             DiscoveryEvent::Removed { device_id } => {
-                self.discovered.remove(&device_id);
-                self.publish();
+                if self.discovered.remove(&device_id).is_some() {
+                    self.publish();
+                }
             }
         }
     }
 
-    /// Redial a trusted device unless we tried very recently.
+    /// Redial a trusted device seen in discovery when its advertised pin
+    /// matches, the destination is a routable LAN address we previously
+    /// authenticated with, and per-device/per-IP rate limits allow it.
     fn maybe_dial_trusted(&mut self, device_id: &str, addr: IpAddr, port: u16) {
+        let Some(record) = self.trust.get_by_id(device_id) else {
+            return;
+        };
+        let Some(peer) = self.discovered.get(device_id) else {
+            return;
+        };
+        if record.pin != peer.pin {
+            tracing::debug!("not auto-dialing {device_id}: discovery pin mismatch");
+            return;
+        }
+        if port == 0 || !is_auto_dial_addr(addr) {
+            tracing::debug!("not auto-dialing {device_id}: unsafe destination {addr}:{port}");
+            return;
+        }
+        let target = SocketAddr::new(addr, port);
+        if !self.trust.is_known_address(device_id, target) {
+            tracing::debug!(
+                "not auto-dialing trusted device {device_id} at new address {target}"
+            );
+            return;
+        }
         let now = Instant::now();
-        if let Some(last) = self.dial_attempts.get(device_id) {
-            if now.duration_since(*last) < REDIAL_INTERVAL {
-                return;
-            }
+        if self
+            .dial_attempts
+            .get(device_id)
+            .is_some_and(|last| now.duration_since(*last) < REDIAL_INTERVAL)
+        {
+            return;
+        }
+        if self
+            .dial_attempts_by_ip
+            .get(&addr)
+            .is_some_and(|last| now.duration_since(*last) < discovery_cfg::DIAL_MIN_INTERVAL_PER_IP)
+        {
+            return;
         }
         self.dial_attempts.insert(device_id.to_string(), now);
+        self.dial_attempts_by_ip.insert(addr, now);
         spawn_dial(
             self.client_config.clone(),
-            SocketAddr::new(addr, port),
+            target,
             DialPurpose::Trusted {
                 device_id: device_id.to_string(),
             },
@@ -2626,6 +2731,14 @@ impl Supervisor {
 
     /// Both sides accepted: persist the peer and upgrade the connection.
     fn finish_pairing(&mut self, conn: PendingConn, peer_id: String, peer_name: String) {
+        if let Err(e) = validate_device_id(&peer_id)
+            .and_then(|_| validate_device_name(&peer_name))
+        {
+            tracing::warn!("refusing to persist paired device: {e}");
+            self.abort_pairing();
+            self.warn("Pairing failed: invalid device details");
+            return;
+        }
         let record = TrustedDevice::new(peer_id.clone(), peer_name.clone(), conn.pin.clone());
         if let Err(e) = self.trust.insert(record) {
             self.set_host_session(None);
@@ -2711,6 +2824,17 @@ impl Supervisor {
         );
         drop(old); // closes the connection it replaced, if any
         self.dial_attempts.remove(peer_id);
+        let known_addr = SocketAddr::new(
+            addr.ip(),
+            if listen_port != 0 {
+                listen_port
+            } else {
+                addr.port()
+            },
+        );
+        if let Err(e) = self.trust.remember_address(peer_id, known_addr) {
+            tracing::warn!("could not remember address for {peer_id}: {e}");
+        }
         // Presence: send our latest status as soon as the peer reconnects.
         if let (Some(status), Some(conn)) = (self.status.local_view(), self.trusted.get(peer_id)) {
             let _ = conn.tx.try_send(Message::StatusUpdate(status));
@@ -2723,6 +2847,18 @@ impl Supervisor {
         self.tick_count = self.tick_count.wrapping_add(1);
         let now = Instant::now();
         let mut dirty = false;
+
+        // Forget stale discovery records and old dial-rate-limit history.
+        let discovered_before = self.discovered.len();
+        self.discovered
+            .retain(|_, peer| now.duration_since(peer.seen_at) <= discovery_cfg::DISCOVERED_TTL);
+        if self.discovered.len() != discovered_before {
+            dirty = true;
+        }
+        self.dial_attempts
+            .retain(|_, last| now.duration_since(*last) <= REDIAL_INTERVAL * 4);
+        self.dial_attempts_by_ip
+            .retain(|_, last| now.duration_since(*last) <= discovery_cfg::DIAL_MIN_INTERVAL_PER_IP * 4);
 
         // Host pairing window closes once the countdown reaches zero; while
         // it is open, republish every tick so UIs can show the countdown.
@@ -2814,7 +2950,11 @@ impl Supervisor {
         // Forget stale inbound admission/rate-limit history.
         self.inbound_gate.prune(now);
 
-        // Prune finished transfers after their UI display TTL.
+        // Expire unanswered offers and prune finished transfers after their
+        // UI display TTL.
+        if self.expire_pending_transfers(now) {
+            dirty = true;
+        }
         if self.transfers.prune(now) {
             dirty = true;
         }
@@ -2857,17 +2997,6 @@ async fn bind_listener() -> Result<TcpListener> {
 }
 
 /// Resolve `host` + `port` to a socket address (IPv4/IPv6 literal or hostname).
-fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    use std::net::ToSocketAddrs as _;
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let mut addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| Error::InvalidInput(format!("cannot resolve {host}:{port}: {e}")))?;
-    addrs
-        .next()
-        .ok_or_else(|| Error::InvalidInput(format!("cannot resolve {host}:{port}")))
-}
-
 /// Best guess of this machine's LAN IPv4 address, used in pairing payloads.
 fn best_local_ipv4() -> Option<IpAddr> {
     let interfaces = if_addrs::get_if_addrs().ok()?;

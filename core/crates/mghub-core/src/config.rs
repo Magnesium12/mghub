@@ -98,8 +98,43 @@ pub mod transfer {
     pub const MAX_FILE_NAME_LEN: usize = 255;
     /// Maximum accepted transfer identifier length in bytes.
     pub const MAX_TRANSFER_ID_LEN: usize = 128;
+    /// Maximum accepted size of a single file (16 GiB).
+    pub const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024;
+    /// Free space that must remain available on the destination filesystem
+    /// after a receive completes.
+    pub const DISK_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+    /// Lifetime of an unanswered file offer before it expires.
+    pub const PENDING_TTL: Duration = Duration::from_secs(120);
+    /// Maximum unanswered file offers retained per peer.
+    pub const MAX_PENDING_OFFERS_PER_PEER: usize = 8;
+    /// Maximum unanswered file offers retained across all peers.
+    pub const MAX_PENDING_OFFERS: usize = 64;
     /// Maximum number of collision suffixes tried before falling back to a token.
     pub const MAX_COLLISION_SUFFIX: u32 = 10_000;
+}
+
+pub mod pairing {
+    /// Maximum accepted pairing URI length in bytes.
+    pub const MAX_URI_LEN: usize = 2048;
+    /// Maximum accepted pairing host length in bytes.
+    pub const MAX_HOST_LEN: usize = 255;
+}
+
+pub mod discovery {
+    use std::time::Duration;
+
+    /// Maximum mDNS records tracked by the browse thread.
+    pub const MAX_KNOWN_RECORDS: usize = 128;
+    /// Lifetime of an mDNS record without a refresh.
+    pub const RECORD_TTL: Duration = Duration::from_secs(180);
+    /// Maximum discovered peers retained by the supervisor.
+    pub const MAX_DISCOVERED_PEERS: usize = 64;
+    /// Lifetime of a discovered peer without a refresh.
+    pub const DISCOVERED_TTL: Duration = Duration::from_secs(120);
+    /// Minimum interval between discovery-triggered dials to one IP address.
+    pub const DIAL_MIN_INTERVAL_PER_IP: Duration = Duration::from_secs(3);
+    /// Maximum number of known addresses remembered per trusted device.
+    pub const MAX_KNOWN_ADDRS_PER_PEER: usize = 4;
 }
 
 pub mod stream {
@@ -123,6 +158,20 @@ pub mod stream {
     pub const PACKET_CHANNEL_CAPACITY: usize = 64;
     /// Bounded capture-frame queue per outgoing stream.
     pub const SINK_CHANNEL_CAPACITY: usize = 32;
+    /// Window for per-stream inbound media rate/bandwidth limits.
+    pub const RECEIVE_RATE_WINDOW: Duration = Duration::from_secs(1);
+    /// Maximum inbound Opus packets decoded per stream per window.
+    pub const MAX_RECEIVE_AUDIO_PACKETS_PER_WINDOW: usize = 200;
+    /// Maximum inbound Opus payload bytes accepted per stream per window.
+    pub const MAX_RECEIVE_AUDIO_BYTES_PER_WINDOW: usize = 512 * 1024;
+    /// Maximum inbound screen frames accepted per stream per window.
+    pub const MAX_RECEIVE_VIDEO_FRAMES_PER_WINDOW: usize = 60;
+    /// Maximum inbound screen payload bytes accepted per stream per window.
+    pub const MAX_RECEIVE_VIDEO_BYTES_PER_WINDOW: usize = 32 * 1024 * 1024;
+    /// Maximum frames queued for platform media callbacks.
+    pub const MAX_QUEUED_FRAMES: usize = 32;
+    /// Maximum aggregate payload bytes queued for platform media callbacks.
+    pub const MAX_QUEUED_FRAME_BYTES: usize = 16 * 1024 * 1024;
     /// Audio channels negotiated when a caller does not specify one.
     pub const DEFAULT_AUDIO_CHANNELS: u8 = 2;
     /// Opus channel bounds accepted by the core.
