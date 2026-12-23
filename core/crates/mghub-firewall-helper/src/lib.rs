@@ -46,10 +46,33 @@ pub trait System {
 
 pub struct RealSystem;
 
+/// Fixed system directories searched for the helper's approved tools.
+const TRUSTED_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+/// Fixed `PATH` passed to children so helper lookups never use the caller's.
+const TRUSTED_PATH: &str = "/usr/bin:/usr/sbin:/bin:/sbin";
+
+/// Resolve only the helper's allowlisted logical tool names to a fixed
+/// absolute path. Anything else, including path-like names, is rejected
+/// without consulting the inherited `PATH`.
+fn trusted_program(program: &str) -> Result<std::path::PathBuf, String> {
+    let name = match program {
+        "firewall-cmd" => "firewall-cmd",
+        "nmcli" => "nmcli",
+        other => return Err(format!("refusing to run untrusted program {other:?}")),
+    };
+    TRUSTED_DIRS
+        .iter()
+        .map(|dir| std::path::Path::new(dir).join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("{program} was not found in trusted system directories"))
+}
+
 impl System for RealSystem {
     fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
-        let output = std::process::Command::new(program)
+        let path = trusted_program(program)?;
+        let output = std::process::Command::new(&path)
             .args(args)
+            .env("PATH", TRUSTED_PATH)
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("could not run {program}: {e}"))?;

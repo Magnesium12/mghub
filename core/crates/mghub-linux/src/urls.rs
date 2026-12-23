@@ -1,9 +1,11 @@
 //! Linux open-URL adapter: opens validated peer URLs with `xdg-open`.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use mghub_core::Node;
+
+use crate::commands;
 
 /// Start watching open-URL requests from the core.
 pub fn start(node: Arc<Node>, rt: tokio::runtime::Handle) {
@@ -28,7 +30,11 @@ pub fn start(node: Arc<Node>, rt: tokio::runtime::Handle) {
             }
             last_revision = request.revision;
             let url = request.url;
-            if let Err(error) = Command::new("xdg-open")
+            let Some(mut command) = commands::command("xdg-open") else {
+                tracing::debug!("could not open URL {url}: xdg-open was not found");
+                continue;
+            };
+            if let Err(error) = command
                 .arg(&url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

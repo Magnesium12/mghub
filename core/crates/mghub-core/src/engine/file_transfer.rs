@@ -23,13 +23,13 @@ mod store;
 mod stream;
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
 use self::store::{OutgoingFile, TransferEntry, TransferPeer};
-use self::stream::{run_receive_task, run_send_task};
+use self::stream::{run_receive_task, run_send_task, ReceiveTask};
 use super::{try_send_control, Supervisor, TrustedConn};
 use crate::config::transfer as cfg;
 use crate::error::{Error, Result};
@@ -50,7 +50,12 @@ pub(super) const PROGRESS_PUBLISH_INTERVAL: Duration = cfg::PROGRESS_PUBLISH_INT
 
 /// Final result reported by a background stream task.
 pub(super) enum TransferOutcome {
-    Completed { sha256: String },
+    Completed {
+        sha256: String,
+        /// Final destination path on the receiver; may differ from the initially
+        /// selected path if a collision appeared before commit.
+        path: Option<PathBuf>,
+    },
     Failed(String),
 }
 
@@ -97,24 +102,35 @@ impl Supervisor {
         Ok(transfer_id)
     }
 
-    /// Apply the local user's answer to an incoming file offer.
+    /// Apply the local user's answer to an incoming file offer. On acceptance
+    /// the reply is completed by the receive task after destination preparation
+    /// (on the blocking pool) and the acceptance response has been queued.
     pub(super) fn respond_transfer(
         &mut self,
         transfer_id: &str,
         accept: bool,
         save_dir: Option<PathBuf>,
-    ) -> Result<()> {
-        let pending = self.pending_incoming(transfer_id)?;
+        reply: oneshot::Sender<Result<()>>,
+    ) {
+        let pending = match self.pending_incoming(transfer_id) {
+            Ok(pending) => pending,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let Some(control_tx) = self.trusted.get(&pending.peer_id).map(|c| c.tx.clone()) else {
             // The peer disconnected while the offer awaited the user.
             self.fail_transfer(transfer_id, "Device disconnected".into());
-            return Err(Error::Closed);
+            let _ = reply.send(Err(Error::Closed));
+            return;
         };
 
         if accept {
-            self.accept_incoming(pending, control_tx, save_dir)
+            self.accept_incoming(pending, control_tx, save_dir, reply);
         } else {
-            self.decline_incoming(pending.id, control_tx)
+            let result = self.decline_incoming(pending.id, control_tx);
+            let _ = reply.send(result);
         }
     }
 
@@ -408,8 +424,8 @@ impl Supervisor {
     /// that was already cancelled are ignored by the lifecycle guard.
     pub(super) fn on_transfer_finished(&mut self, transfer_id: String, outcome: TransferOutcome) {
         match outcome {
-            TransferOutcome::Completed { sha256 } => {
-                if self.complete_transfer(&transfer_id, sha256) {
+            TransferOutcome::Completed { sha256, path } => {
+                if self.complete_transfer(&transfer_id, sha256, path) {
                     self.publish();
                 }
             }
@@ -417,12 +433,15 @@ impl Supervisor {
         }
     }
 
-    fn complete_transfer(&mut self, transfer_id: &str, sha256: String) -> bool {
+    fn complete_transfer(&mut self, transfer_id: &str, sha256: String, path: Option<PathBuf>) -> bool {
         let Some(entry) = self.transfers.get_mut(transfer_id) else {
             return false;
         };
         if entry.lifecycle.is_terminal() {
             return false;
+        }
+        if let Some(path) = path {
+            entry.local_path = Some(path);
         }
         entry.task = None;
         entry.recv_conn_tx = None;
@@ -473,75 +492,33 @@ impl Supervisor {
         pending: PendingIncoming,
         control_tx: mpsc::Sender<Message>,
         save_dir: Option<PathBuf>,
-    ) -> Result<()> {
-        let final_path = self.receive_destination(save_dir, &pending.file_name)?;
-        let space_dir = final_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let Err(error) = transfer::ensure_free_space(space_dir, pending.file_size) {
-            let _ = control_tx.try_send(Message::TransferResponse(TransferResponse {
-                transfer_id: pending.id.clone(),
-                accepted: false,
-            }));
-            self.fail_transfer(&pending.id, error.to_string());
-            return Err(error);
-        }
+        reply: oneshot::Sender<Result<()>>,
+    ) {
+        let reserved = self.transfers.reserved_receive_paths();
 
-        // Install the hand-off slot and receive task BEFORE acknowledging, so
-        // the sender's data connection can never arrive before we can accept it.
+        // Install the hand-off slot and receive task BEFORE the acceptance
+        // response is sent by the task, so the sender's data connection can
+        // never arrive before we can accept it.
         let (conn_tx, conn_rx) = oneshot::channel();
-        let task = tokio::spawn(run_receive_task(
+        let task = tokio::spawn(run_receive_task(ReceiveTask {
             conn_rx,
-            pending.id.clone(),
-            pending.file_size,
-            final_path.clone(),
-            self.ev_tx.clone(),
-        ));
+            transfer_id: pending.id.clone(),
+            file_name: pending.file_name,
+            file_size: pending.file_size,
+            save_dir,
+            data_dir: self.data_dir.clone(),
+            reserved,
+            control_tx,
+            ev_tx: self.ev_tx.clone(),
+            reply,
+        }));
         if let Some(entry) = self.transfers.get_mut(&pending.id) {
             entry.lifecycle.status = TransferStatus::Active;
-            entry.local_path = Some(final_path);
+            entry.local_path = None;
             entry.recv_conn_tx = Some(conn_tx);
             entry.task = Some(task);
         }
-
-        if let Err(error) = try_send_control(
-            &control_tx,
-            Message::TransferResponse(TransferResponse {
-                transfer_id: pending.id.clone(),
-                accepted: true,
-            }),
-        ) {
-            self.fail_transfer(&pending.id, error.to_string());
-            return Err(error);
-        }
         self.publish();
-        Ok(())
-    }
-
-    /// Resolve the destination folder, create it and pick a non-colliding file
-    /// name. Paths reserved by other active receives are avoided so two
-    /// simultaneous transfers cannot race to the same final name.
-    fn receive_destination(
-        &self,
-        save_dir: Option<PathBuf>,
-        file_name: &str,
-    ) -> Result<PathBuf> {
-        // The UI may pass a user-chosen folder; headless/platform callers use
-        // `<data_dir>/incoming` so received files have a predictable home.
-        let dir = save_dir.unwrap_or_else(|| self.data_dir.join("incoming"));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| Error::InvalidInput(format!("cannot create {}: {e}", dir.display())))?;
-        let metadata = std::fs::metadata(&dir)
-            .map_err(|e| Error::InvalidInput(format!("cannot use {}: {e}", dir.display())))?;
-        if !metadata.is_dir() {
-            return Err(Error::InvalidInput(format!(
-                "{} is not a directory",
-                dir.display()
-            )));
-        }
-        let reserved = self.transfers.reserved_receive_paths();
-        Ok(transfer::pick_destination(&dir, file_name, &reserved))
     }
 
     /// Trusted record plus live control connection for `device_id`. The record

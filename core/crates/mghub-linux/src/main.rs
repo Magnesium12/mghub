@@ -7,6 +7,7 @@
 
 mod audio;
 mod clipboard;
+mod commands;
 mod config;
 mod find_alert;
 mod lock;

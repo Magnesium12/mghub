@@ -10,13 +10,15 @@ use std::time::Instant;
 
 use rustls::ClientConfig;
 use tokio::io::AsyncWriteExt as _;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
-use super::super::{EngineEvent, EventTx, CONNECTION_WRITE_TIMEOUT, HANDSHAKE_TIMEOUT};
+use super::super::{
+    try_send_control, EngineEvent, EventTx, CONNECTION_WRITE_TIMEOUT, HANDSHAKE_TIMEOUT,
+};
 use super::{TransferOutcome, PROGRESS_PUBLISH_INTERVAL, TRANSFER_CONNECT_TIMEOUT};
 use crate::error::{Error, Result};
-use crate::protocol::{write_message, Message, TransferOpen};
+use crate::protocol::{write_message, Message, TransferOpen, TransferResponse};
 use crate::transfer;
 use crate::transport::{self, SecureConnection};
 
@@ -98,25 +100,98 @@ pub(super) async fn run_send_task(
     }
     .await;
 
-    report_outcome(ev_tx, transfer_id, result).await;
+    report_send_outcome(ev_tx, transfer_id, result).await;
 }
 
-/// Receiver task: wait for the authenticated data connection (handed over by
-/// the supervisor after `TransferOpen`), then stream into the destination.
-pub(super) async fn run_receive_task(
-    conn_rx: oneshot::Receiver<SecureConnection>,
-    transfer_id: String,
-    file_size: u64,
-    final_path: PathBuf,
-    ev_tx: EventTx,
-) {
+/// Receiver task arguments. Destination preparation (directory creation, name
+/// selection and free-space check) happens inside the task on the blocking
+/// pool so the supervisor actor never performs blocking filesystem I/O.
+pub(super) struct ReceiveTask {
+    pub(super) conn_rx: oneshot::Receiver<SecureConnection>,
+    pub(super) transfer_id: String,
+    pub(super) file_name: String,
+    pub(super) file_size: u64,
+    pub(super) save_dir: Option<PathBuf>,
+    pub(super) data_dir: PathBuf,
+    pub(super) reserved: Vec<PathBuf>,
+    pub(super) control_tx: mpsc::Sender<Message>,
+    pub(super) ev_tx: EventTx,
+    pub(super) reply: oneshot::Sender<Result<()>>,
+}
+
+/// Receiver task: prepare the destination, acknowledge the offer, wait for
+/// the authenticated data connection handed over by the supervisor, then
+/// stream into the destination without blocking Tokio workers.
+pub(super) async fn run_receive_task(req: ReceiveTask) {
+    let ReceiveTask {
+        conn_rx,
+        transfer_id,
+        file_name,
+        file_size,
+        save_dir,
+        data_dir,
+        reserved,
+        control_tx,
+        ev_tx,
+        reply,
+    } = req;
+
+    // Prepare destination and verify free space off the async workers before
+    // accepting the offer, so the sender only opens its data connection once
+    // the receiver is ready (or gets an immediate decline on failure).
+    let prepared = tokio::task::spawn_blocking(move || {
+        transfer::prepare_destination(
+            &data_dir,
+            save_dir.as_deref(),
+            &file_name,
+            &reserved,
+            file_size,
+        )
+    })
+    .await
+    .map_err(|error| {
+        Error::Internal(format!("destination preparation task failed: {error}"))
+    })
+    .and_then(|result| result);
+
+    let final_path = match prepared {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = try_send_control(
+                &control_tx,
+                Message::TransferResponse(TransferResponse {
+                    transfer_id: transfer_id.clone(),
+                    accepted: false,
+                }),
+            );
+            let message = error.to_string();
+            let _ = reply.send(Err(error));
+            send_failure(ev_tx, transfer_id, message).await;
+            return;
+        }
+    };
+
+    if let Err(error) = try_send_control(
+        &control_tx,
+        Message::TransferResponse(TransferResponse {
+            transfer_id: transfer_id.clone(),
+            accepted: true,
+        }),
+    ) {
+        let message = error.to_string();
+        let _ = reply.send(Err(error));
+        send_failure(ev_tx, transfer_id, message).await;
+        return;
+    }
+    let _ = reply.send(Ok(()));
+
     let result = async {
         let mut conn = timeout(TRANSFER_CONNECT_TIMEOUT, conn_rx)
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::Closed)?;
         let mut reporter = ProgressReporter::new(ev_tx.clone(), transfer_id.clone());
-        let hash = transfer::receive_file_over(
+        let received = transfer::receive_file_over(
             &mut conn,
             &transfer_id,
             file_size,
@@ -125,17 +200,48 @@ pub(super) async fn run_receive_task(
         )
         .await?;
         let _ = timeout(CONNECTION_WRITE_TIMEOUT, conn.shutdown()).await;
-        Ok::<String, Error>(hash)
+        Ok::<transfer::ReceivedFile, Error>(received)
     }
     .await;
 
-    report_outcome(ev_tx, transfer_id, result).await;
+    report_receive_outcome(ev_tx, transfer_id, result).await;
 }
 
-/// Convert a stream task result into the supervisor event both tasks share.
-async fn report_outcome(ev_tx: EventTx, transfer_id: String, result: Result<String>) {
+async fn send_failure(ev_tx: EventTx, transfer_id: String, error: String) {
+    let _ = ev_tx
+        .send(EngineEvent::TransferFinished {
+            transfer_id,
+            outcome: TransferOutcome::Failed(error),
+        })
+        .await;
+}
+
+async fn report_send_outcome(ev_tx: EventTx, transfer_id: String, result: Result<String>) {
     let outcome = match result {
-        Ok(sha256) => TransferOutcome::Completed { sha256 },
+        Ok(sha256) => TransferOutcome::Completed {
+            sha256,
+            path: None,
+        },
+        Err(error) => TransferOutcome::Failed(error.to_string()),
+    };
+    let _ = ev_tx
+        .send(EngineEvent::TransferFinished {
+            transfer_id,
+            outcome,
+        })
+        .await;
+}
+
+async fn report_receive_outcome(
+    ev_tx: EventTx,
+    transfer_id: String,
+    result: Result<transfer::ReceivedFile>,
+) {
+    let outcome = match result {
+        Ok(received) => TransferOutcome::Completed {
+            sha256: received.sha256,
+            path: Some(received.path),
+        },
         Err(error) => TransferOutcome::Failed(error.to_string()),
     };
     let _ = ev_tx

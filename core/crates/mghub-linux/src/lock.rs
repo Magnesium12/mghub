@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use mghub_core::Node;
 
+use crate::commands;
+
 /// Start watching remote lock requests from the core.
 pub fn start(node: Arc<Node>, rt: tokio::runtime::Handle) {
     rt.spawn(async move {
@@ -88,7 +90,10 @@ fn lock_via_screensaver() -> bool {
 }
 
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
-    std::process::Command::new(program)
+    let Some(mut command) = commands::command(program) else {
+        return false;
+    };
+    command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

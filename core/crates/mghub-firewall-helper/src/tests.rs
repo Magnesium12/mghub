@@ -484,6 +484,24 @@ fn switching_between_answers_undoes_previous_helper_state() {
 }
 
 #[test]
+fn trusted_program_only_accepts_allowlisted_names() {
+    for program in ["/bin/sh", "sh", "../nmcli", "firewall-cmd\0", "sudo"] {
+        let error = trusted_program(program).unwrap_err();
+        assert!(error.contains("untrusted program"), "{program}: {error}");
+    }
+    for program in ["firewall-cmd", "nmcli"] {
+        match trusted_program(program) {
+            Ok(path) => {
+                assert!(path.is_absolute());
+                assert!(TRUSTED_DIRS.iter().any(|dir| path.parent()
+                    == Some(std::path::Path::new(dir))));
+            }
+            Err(error) => assert!(error.contains("not found"), "{program}: {error}"),
+        }
+    }
+}
+
+#[test]
 fn home_activation_failure_rolls_back_zone_and_connection() {
     let fake = Fake::new();
     fake.fail_up.set(true);

@@ -23,6 +23,10 @@ Only one Rust source file was not read: `core/crates/mghub-core/tests/e2e.rs` (t
 | 11 | Low | Wayland clipboard adapter buffers unbounded local clipboard content | Small (0.5 day) | **Fixed** |
 | 12 | Low | `notify-send` fallback allows option injection via peer-controlled text | Trivial (15-30 min) | **Fixed** |
 | 13 | Low | Firewall helper accepts state path/helper path from environment (hardening) | Trivial (15-30 min) | **Fixed** |
+| 14 | Low | Final transfer rename can overwrite a destination created after collision check (TOCTOU) | Small (1-2 hours) | **Fixed** |
+| 15 | Low | Incoming file names may start with `.` (hidden files accepted) | Trivial (15-30 min) | **Fixed** |
+| 16 | Low | Blocking filesystem calls on Tokio/supervisor paths | Small-Medium (0.5 day) | **Fixed** |
+| 17 | Low | External commands resolved through `PATH` (privileged helper and desktop adapters; hardening) | Small (1-2 hours) | **Fixed** |
 
 Effort estimates cover implementation plus focused tests, but not full release/platform validation.
 
@@ -168,6 +172,49 @@ Effort estimates cover implementation plus focused tests, but not full release/p
 - **Location:** `core/crates/mghub-firewall-helper/src/main.rs:48-52`; related unprivileged test seam in `core/crates/mghub-linux/src/wifi_trust.rs:180-184`
 - **Trigger:** The root helper reads `MGHUB_FIREWALL_STATE` as the state file path. Normal `pkexec` sanitizes the environment, so unprivileged callers cannot inject it through polkit; however, a wrapper/sudo invocation that preserves environment variables could point the root-owned helper at an arbitrary state path. The unprivileged app also honors `MGHUB_FIREWALL_HELPER`, letting the environment choose which executable the app launches.
 - **Fix:** Hard-code `DEFAULT_STATE_PATH` in the production binary and keep custom paths only in `execute()` tests. Gate `MGHUB_FIREWALL_STATE` and `MGHUB_FIREWALL_HELPER` behind `#[cfg(test)]` or remove them from release builds. Also fsync the parent directory after the helper state rename for durability.
+
+## 14. Final transfer rename can overwrite a destination created after collision check (TOCTOU)
+
+- **Status:** Fixed. The receiver commits its partial file with a no-replace `renameat2` (`rustix::fs::renameat_with` with `RENAME_NOREPLACE`) and retries collision-suffix candidates on `EEXIST`, so an existing destination is never overwritten; the final committed path is returned and reflected in transfer state. Tests cover both a pre-existing destination and a destination created after selection.
+- **Severity:** Low
+- **Effort:** Small (1-2 hours)
+- **Location:** `core/crates/mghub-core/src/transfer.rs:110-135` (`pick_destination`), `core/crates/mghub-core/src/transfer.rs:425` (`tokio::fs::rename`), called via `core/crates/mghub-core/src/engine/file_transfer.rs:544`
+- **Trigger:** When accepting an incoming offer, `pick_destination` checks `candidate.exists()` and compares against paths reserved by other in-app receives, then returns the path. The receive task later calls `tokio::fs::rename(&temp_path, final_path)`, which on Unix atomically replaces an existing destination. Any file or symlink created at `final_path` between destination selection and final rename (by the user, another local app, or a race with a local process) is silently overwritten. Another mghub receive is prevented by the reserved-path list, but the filesystem itself is not reserved.
+- **Fix:** Reserve the final path atomically. After the hash verifies, use a no-replace rename (`renameat2` with `RENAME_NOREPLACE`, or `link` + unlink) and on `EEXIST` choose the next suffix and retry rather than replacing the destination. Alternatively create a placeholder with `create_new` at selection time, but still verify it was not replaced before publishing.
+
+## 15. Incoming file names may start with `.` (hidden files accepted)
+
+- **Status:** Fixed. `validate_file_name` rejects any name beginning with `.` in addition to `.`/`..`, path separators, NUL/control characters, and overlength names; tests cover `.bashrc`, `.profile`, and `.config`. Generated `.mghub-<id>.part` temporary names stay internal to `partial_path`.
+- **Severity:** Low
+- **Effort:** Trivial (15-30 min)
+- **Location:** `core/crates/mghub-core/src/transfer.rs:40-54` (`validate_file_name`), used by offer validation at `core/crates/mghub-core/src/engine/file_transfer.rs:594`
+- **Trigger:** A paired peer with `PERM_FILES` sends a valid offer whose `file_name` is a dotfile such as `.bashrc`, `.profile`, or `.config`. `validate_file_name` rejects only exact `.`/`..`, path separators, NUL/control characters, and overlong names; it accepts a leading `.`. If the user accepts the transfer into a directory where that name does not already exist (for example their home directory or `~/incoming`), the result is a hidden file that is not shown by default in many file managers and can be overlooked. Existing files are not overwritten because `pick_destination` adds a suffix, so this is concealment/planting of hidden files rather than arbitrary overwrite.
+- **Fix:** Reject names beginning with `.` (and optionally trailing dots/spaces) in `validate_file_name` for peer-supplied destination names. Keep generated temporary names (for example `.mghub-<id>.part`) internal to `partial_path`, which does not rely on `validate_file_name`.
+
+## 16. Blocking filesystem calls on Tokio/supervisor paths
+
+- **Status:** Fixed. Destination preparation (`create_dir_all`, directory metadata, collision selection, free-space check) moved out of the supervisor actor into the receiving task on the blocking pool before accepting the offer. `receive_file_over` now runs `statvfs`, partial-file creation, cleanup removal, and the no-replace commit through `spawn_blocking`, and `PartialFileGuard::drop` offloads removal to the blocking pool. The supervisor actor no longer performs blocking filesystem I/O on transfer paths.
+- **Severity:** Low
+- **Effort:** Small-Medium (0.5 day)
+- **Locations:**
+  - `core/crates/mghub-core/src/engine/file_transfer.rs:533-536` — `std::fs::create_dir_all` and `std::fs::metadata` run inline in the supervisor actor while resolving a receive destination
+  - `core/crates/mghub-core/src/transfer.rs:110-135` and `164-193` — sync `Path::exists`/metadata in `pick_destination` and `create_partial_file`
+  - `core/crates/mghub-core/src/transfer.rs:72-88` — synchronous `rustix::fs::statvfs` via `ensure_free_space`, called at `transfer.rs:404` from the async receive task
+  - `core/crates/mghub-core/src/transfer.rs:169-175` — `PartialFileGuard::drop` calls synchronous `std::fs::remove_file` during async task cleanup/abort
+- **Trigger:** A local user accepts an incoming file into a slow, hung, or remote filesystem (NFS/FUSE/smb). The synchronous metadata, `statvfs`, `open`, and cleanup operations block the single supervisor actor or a Tokio worker thread, freezing all other node work (heartbeats, control messages, timers, UI state) for the duration. The supervisor path is also exercised on every acceptance, so a remote peer can repeatedly trigger it whenever the user accepts offers to such a location.
+- **Fix:** Use `tokio::fs` APIs (or `tokio::task::spawn_blocking` / `block_in_place`) for all destination-side filesystem operations reachable from async tasks and the supervisor. Move destination validation and directory creation into the receive task or a blocking pool before responding/starting work, and perform partial-file cleanup in a blocking context. Keep the supervisor actor free of blocking I/O.
+
+## 17. External commands resolved through `PATH` (privileged helper and desktop adapters; hardening)
+
+- **Status:** Fixed. The privileged helper accepts only the allowlisted logical names `firewall-cmd` and `nmcli`, resolving them to fixed absolute paths under `/usr/bin`, `/usr/sbin`, `/bin`, or `/sbin` and passing a fixed child `PATH`; all other program names are refused. The Linux adapters resolve external tools through the new `commands` module against fixed system directories with a fixed child `PATH`, never the inherited process `PATH`; `pkexec` and helper paths remain fixed absolute paths in release builds.
+- **Severity:** Low (defense-in-depth; no direct privilege escalation under normal `pkexec`/desktop launch)
+- **Effort:** Small (1-2 hours)
+- **Locations:**
+  - `core/crates/mghub-firewall-helper/src/lib.rs:49-55, 267-273` — root helper runs `Command::new("firewall-cmd")` and `Command::new("nmcli")` by bare name
+  - `core/crates/mghub-linux/src/wifi_trust.rs:169-214, 238-243` — `command_exists` and `Command::new` use the process `PATH` for `systemctl`, `pgrep`, `nmcli`, and `firewall-cmd`
+  - `core/crates/mghub-linux/src/urls.rs:30-33`, `core/crates/mghub-linux/src/transfer_actions.rs:93`, `core/crates/mghub-linux/src/notifications.rs:58`, `core/crates/mghub-linux/src/clipboard.rs:194, 332, 357`, `core/crates/mghub-linux/src/lock.rs:91`, `core/crates/mghub-linux/src/find_alert.rs:92-101` — bare-name `xdg-open`, `notify-send`, `wl-paste`, `wl-copy`, `loginctl`, `xdg-screensaver`, and sound players
+- **Trigger:** `pkexec` resets `PATH` to a safe system list plus the target user's home `bin` (`/usr/sbin:/usr/bin:/sbin:/bin:/root/bin` for root), so the root helper normally resolves expected system binaries. However, if the helper is launched outside `pkexec` by a wrapper/sudo configuration that preserves a caller-controlled `PATH`, or if the root home `bin` directory is modified, the bare command names execute attacker-chosen binaries as root. The unprivileged desktop adapters similarly resolve peer-triggered `xdg-open` and related tools from the session `PATH`; this is normally same-user only, but it weakens command integrity and makes a malicious inherited `PATH` able to intercept remote-triggered actions.
+- **Fix:** In the privileged helper, resolve tools to fixed absolute paths (for example `/usr/bin/firewall-cmd`, `/usr/bin/nmcli`) or set a hardcoded trusted `PATH` before spawning and validate the resolved path. In the unprivileged adapters, prefer absolute paths for system tools and fall back to a fixed search list rather than arbitrary caller `PATH` entries.
 
 ---
 

@@ -1730,8 +1730,7 @@ impl Supervisor {
                 save_dir,
                 reply,
             } => {
-                let result = self.respond_transfer(&transfer_id, accept, save_dir);
-                let _ = reply.send(result);
+                self.respond_transfer(&transfer_id, accept, save_dir, reply);
             }
             Command::CancelTransfer { transfer_id } => {
                 self.cancel_transfer_with_reason(&transfer_id, "Cancelled", true, None);

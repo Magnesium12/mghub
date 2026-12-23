@@ -12,6 +12,7 @@ use adw::prelude::*;
 use async_channel::Sender;
 use mghub_core::Node;
 
+use crate::commands;
 use crate::transfer_ui::TransferCallbacks;
 use crate::ui::UiMessage;
 
@@ -90,7 +91,9 @@ fn open_folder(path: &str) {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from(path));
-    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    if let Some(mut command) = commands::command("xdg-open") {
+        let _ = command.arg(target).spawn();
+    }
 }
 
 /// Open a file chooser and offer the selected file to `device_id`.

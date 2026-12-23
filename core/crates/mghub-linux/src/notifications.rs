@@ -14,6 +14,7 @@ use mghub_core::notification::{preview, sanitize_display_text};
 use mghub_core::state::NotificationView;
 use mghub_core::Node;
 
+use crate::commands;
 use crate::config::adapters;
 
 /// Start forwarding core notification revisions to the desktop.
@@ -55,11 +56,13 @@ fn run_notifier(rx: mpsc::Receiver<NotificationView>) {
         let (summary, body) = format_notification(&note);
         if let Err(error) = show_via_zbus(&summary, &body) {
             tracing::debug!("D-Bus notification failed ({error}); trying notify-send");
-            let _ = std::process::Command::new("notify-send")
-                .arg("--")
-                .arg(&summary)
-                .arg(&body)
-                .spawn();
+            if let Some(mut command) = commands::command("notify-send") {
+                let _ = command
+                    .arg("--")
+                    .arg(&summary)
+                    .arg(&body)
+                    .spawn();
+            }
         }
     }
 }

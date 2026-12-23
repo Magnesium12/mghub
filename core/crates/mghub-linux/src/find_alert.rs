@@ -10,6 +10,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
+use crate::commands;
 use crate::config::ui;
 
 /// Show the fullscreen find alert for `peer_name` and return its window.
@@ -89,12 +90,17 @@ fn play_alarm() {
         return;
     }
     // Last resort on minimal systems.
-    let _ = std::process::Command::new("beep").spawn();
+    if let Some(mut command) = commands::command("beep") {
+        let _ = command.spawn();
+    }
 }
 
 fn spawn_first(candidates: &[(&str, &[&str])]) -> bool {
     for (program, args) in candidates {
-        let result = std::process::Command::new(program)
+        let Some(mut command) = commands::command(program) else {
+            continue;
+        };
+        let result = command
             .args(*args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

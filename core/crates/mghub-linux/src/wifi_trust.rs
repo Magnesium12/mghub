@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use mghub_core::util::{now_unix, read_json_if_exists, write_atomic};
 
+use crate::commands;
+
 pub const HELPER_PATH: &str = "/usr/lib/mghub/mghub-firewall-helper";
 pub const PKEXEC_PATH: &str = "/usr/bin/pkexec";
 
@@ -167,14 +169,7 @@ pub struct WifiTrustStatus {
 }
 
 fn command_exists(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let candidate = dir.join(name);
-                candidate.is_file()
-            })
-        })
-        .unwrap_or(false)
+    commands::resolve(name).is_some()
 }
 
 fn helper_invocation() -> (String, Vec<String>) {
@@ -193,16 +188,13 @@ fn helper_invocation() -> (String, Vec<String>) {
 }
 
 fn firewalld_active() -> bool {
-    if command_exists("systemctl") {
-        if let Ok(status) = Command::new("systemctl")
-            .args(["is-active", "--quiet", "firewalld"])
-            .status()
-        {
+    if let Some(mut command) = commands::command("systemctl") {
+        if let Ok(status) = command.args(["is-active", "--quiet", "firewalld"]).status() {
             return status.success();
         }
     }
-    if command_exists("pgrep") {
-        if let Ok(status) = Command::new("pgrep")
+    if let Some(mut command) = commands::command("pgrep") {
+        if let Ok(status) = command
             .args(["-x", "firewalld"])
             .stdout(std::process::Stdio::null())
             .status()
@@ -236,7 +228,9 @@ pub fn detect_dependencies() -> Dependencies {
 }
 
 fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
+    let mut command = commands::command(program)
+        .ok_or_else(|| format!("trusted {program} was not found in system directories"))?;
+    let output = command
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
@@ -458,6 +452,7 @@ impl HelperRunner for RealHelper {
         args.push(uuid.to_string());
         let output = Command::new(&program)
             .args(&args)
+            .env("PATH", commands::TRUSTED_PATH)
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("could not run firewall helper: {e}"))?;

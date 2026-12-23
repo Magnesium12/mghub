@@ -18,6 +18,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{renameat_with, RenameFlags, CWD};
+use rustix::io::Errno;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::time::timeout;
@@ -35,14 +37,13 @@ const MAX_FILE_NAME_LEN: usize = cfg::MAX_FILE_NAME_LEN;
 /// Check that a peer-supplied file name is a plain name, not a path.
 ///
 /// Receivers must never let a peer write outside the chosen destination
-/// directory, so separators, dot segments and control characters are rejected
-/// rather than silently rewritten.
+/// directory, so separators, dot segments, hidden dotfiles and control
+/// characters are rejected rather than silently rewritten.
 pub fn validate_file_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_FILE_NAME_LEN {
         return Err(Error::InvalidInput("file name is empty or too long".into()));
     }
-    if name == "."
-        || name == ".."
+    if name.starts_with('.')
         || name.contains('/')
         || name.contains('\\')
         || name.contains('\0')
@@ -108,30 +109,71 @@ pub fn validate_transfer_id(id: &str) -> Result<()> {
 ///
 /// Collisions get a `" (1)"`, `" (2)"`, … suffix before the extension.
 pub fn pick_destination(dir: &Path, file_name: &str, reserved: &[PathBuf]) -> PathBuf {
-    let candidate = dir.join(file_name);
-    if !candidate.exists() && !reserved.contains(&candidate) {
-        return candidate;
-    }
-
-    let path = Path::new(file_name);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
-    let ext = path.extension().and_then(|s| s.to_str());
-    for n in 1..cfg::MAX_COLLISION_SUFFIX {
-        let name = match ext {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        };
-        let candidate = dir.join(name);
+    for n in 0..cfg::MAX_COLLISION_SUFFIX {
+        let candidate = collision_candidate(dir, file_name, n);
         if !candidate.exists() && !reserved.contains(&candidate) {
             return candidate;
         }
     }
     // Practically unreachable; still stay inside `dir` and avoid overwriting.
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
     dir.join(format!(
-        "{}-{}",
-        stem,
+        "{stem}-{}",
         crate::util::random_device_id()
     ))
+}
+
+/// Candidate name for collision index `n` (`0` is the original name).
+fn collision_candidate(dir: &Path, file_name: &str, n: u32) -> PathBuf {
+    if n == 0 {
+        return dir.join(file_name);
+    }
+    let path = Path::new(file_name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
+    let ext = path.extension().and_then(|s| s.to_str());
+    let name = match ext {
+        Some(ext) => format!("{stem} ({n}).{ext}"),
+        None => format!("{stem} ({n})"),
+    };
+    dir.join(name)
+}
+
+/// Synchronous destination preparation for a receive.
+///
+/// Call this only from a blocking context (for example inside
+/// `tokio::task::spawn_blocking`): it creates the destination directory,
+/// verifies it is a directory, picks a non-colliding name and checks free
+/// space.
+pub fn prepare_destination(
+    default_dir: &Path,
+    save_dir: Option<&Path>,
+    file_name: &str,
+    reserved: &[PathBuf],
+    file_size: u64,
+) -> Result<PathBuf> {
+    let dir = save_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_dir.join("incoming"));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| Error::InvalidInput(format!("cannot create {}: {e}", dir.display())))?;
+    let metadata = std::fs::metadata(&dir)
+        .map_err(|e| Error::InvalidInput(format!("cannot use {}: {e}", dir.display())))?;
+    if !metadata.is_dir() {
+        return Err(Error::InvalidInput(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    let final_path = pick_destination(&dir, file_name, reserved);
+    let space_dir = final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_free_space(space_dir, file_size)?;
+    Ok(final_path)
 }
 
 /// Hidden temporary path used while a receive is in progress. It depends only
@@ -164,17 +206,50 @@ impl PartialFileGuard {
     fn disarm(&mut self) {
         self.path = None;
     }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
 }
 
 impl Drop for PartialFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+            // Task cancellation/abort can drop the guard on an async worker.
+            // Offload removal to the blocking pool when a runtime is available
+            // so cleanup never blocks a Tokio worker.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let _ = handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(path);
+                });
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
 
+async fn remove_partial(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_file(path);
+    })
+    .await;
+}
+
+fn join_blocking_error(error: tokio::task::JoinError) -> Error {
+    Error::Internal(format!("blocking filesystem task failed: {error}"))
+}
+
+async fn ensure_free_space_async(path: &Path, needed: u64) -> Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || ensure_free_space(&path, needed))
+        .await
+        .map_err(join_blocking_error)?
+}
+
 /// Create a fresh partial file with owner-only permissions on Unix.
+///
+/// Synchronous: call from a blocking context.
 fn create_partial_file(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -184,6 +259,44 @@ fn create_partial_file(path: &Path) -> Result<std::fs::File> {
         options.mode(0o600);
     }
     Ok(options.open(path)?)
+}
+
+/// Rename `temp_path` to `final_path` (or the next free collision suffix)
+/// without ever replacing an existing destination.
+///
+/// `renameat2(RENAME_NOREPLACE)` closes the check-then-rename race: if the
+/// chosen destination appeared after a previous `exists()` check, the rename
+/// fails with `EEXIST` and we try the next suffix instead.
+fn commit_no_replace(temp_path: &Path, final_path: &Path) -> Result<PathBuf> {
+    let parent = final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = final_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Internal("destination path has no file name".into()))?;
+
+    for n in 0..cfg::MAX_COLLISION_SUFFIX {
+        let candidate = collision_candidate(parent, file_name, n);
+        match renameat_with(CWD, temp_path, CWD, &candidate, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error == Errno::EXIST => continue,
+            Err(error) => return Err(Error::Io(error.into())),
+        }
+    }
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let fallback = parent.join(format!(
+        "{stem}-{}",
+        crate::util::random_device_id()
+    ));
+    match renameat_with(CWD, temp_path, CWD, &fallback, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(fallback),
+        Err(error) => Err(Error::Io(error.into())),
+    }
 }
 
 /// Write one length-prefixed file chunk.
@@ -325,7 +438,7 @@ where
 
     while received < file_size {
         let remaining = file_size - received;
-        ensure_free_space(space_path, remaining)?;
+        ensure_free_space_async(space_path, remaining).await?;
         let len = timeout(cfg::IO_TIMEOUT, read_chunk_len(stream))
             .await
             .map_err(|_| Error::Timeout)??;
@@ -380,18 +493,28 @@ async fn verify_trailer<S: AsyncRead + Unpin>(
     }
 }
 
+/// A verified received file and its final path. The path can differ from the
+/// initially requested name when a collision appeared before the atomic commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedFile {
+    pub sha256: String,
+    pub path: PathBuf,
+}
+
 /// Receive exactly `file_size` bytes from `stream` into `final_path`.
 ///
 /// Data lands in a partial file first; it is hashed while streaming and only
-/// renamed to `final_path` after the sender's trailer hash matches. Returns
-/// the verified SHA-256 hex digest.
+/// committed after the sender's trailer hash matches. The commit uses a
+/// no-replace rename and may add a collision suffix if another file appeared
+/// at the destination in the meantime. Returns the verified SHA-256 hex digest
+/// and final path.
 pub async fn receive_file_over<S, F>(
     stream: &mut S,
     transfer_id: &str,
     file_size: u64,
     final_path: &Path,
     mut on_progress: F,
-) -> Result<String>
+) -> Result<ReceivedFile>
 where
     S: AsyncRead + Unpin,
     F: FnMut(u64),
@@ -399,32 +522,57 @@ where
     validate_file_size(file_size)?;
     let parent = final_path
         .parent()
-        .ok_or_else(|| Error::Internal("destination path has no parent".into()))?;
-    tokio::fs::create_dir_all(parent).await?;
-    ensure_free_space(parent, file_size)?;
+        .ok_or_else(|| Error::Internal("destination path has no parent".into()))?
+        .to_path_buf();
+    tokio::fs::create_dir_all(&parent).await?;
+    ensure_free_space_async(&parent, file_size).await?;
 
     // The guard removes the hidden partial file on every early return or task
-    // abort; it is disarmed only after the atomic rename succeeds.
+    // abort; it is disarmed only after the atomic no-replace commit succeeds.
     let temp_path = partial_path(final_path, transfer_id);
     let mut guard = PartialFileGuard::new(temp_path.clone());
-    let std_file = create_partial_file(&temp_path)?;
-    let mut file = tokio::fs::File::from_std(std_file);
 
-    let local_hash =
-        receive_chunks(stream, file_size, &mut file, parent, &mut on_progress).await?;
+    let result = async {
+        let create_path = temp_path.clone();
+        let std_file = tokio::task::spawn_blocking(move || create_partial_file(&create_path))
+            .await
+            .map_err(join_blocking_error)??;
+        let mut file = tokio::fs::File::from_std(std_file);
 
-    // Persist the bytes before exposing the file under its final name. If we
-    // crash after rename, the file is durable; if we crash before, only a
-    // removable partial file exists.
-    file.flush().await?;
-    file.sync_all().await?;
-    drop(file);
+        let local_hash =
+            receive_chunks(stream, file_size, &mut file, &parent, &mut on_progress).await?;
 
-    verify_trailer(stream, transfer_id, &local_hash).await?;
+        // Persist the bytes before exposing the file under its final name. If
+        // we crash after commit, the file is durable; if we crash before, only
+        // a removable partial file exists.
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
 
-    tokio::fs::rename(&temp_path, final_path).await?;
-    guard.disarm();
-    Ok(local_hash)
+        verify_trailer(stream, transfer_id, &local_hash).await?;
+
+        let temp_for_commit = temp_path.clone();
+        let final_for_commit = final_path.to_path_buf();
+        let committed =
+            tokio::task::spawn_blocking(move || commit_no_replace(&temp_for_commit, &final_for_commit))
+                .await
+                .map_err(join_blocking_error)??;
+        Ok::<(String, PathBuf), Error>((local_hash, committed))
+    }
+    .await;
+
+    match result {
+        Ok((sha256, path)) => {
+            guard.disarm();
+            Ok(ReceivedFile { sha256, path })
+        }
+        Err(error) => {
+            if let Some(path) = guard.take() {
+                remove_partial(path).await;
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -445,10 +593,20 @@ mod tests {
     fn rejects_path_traversal_names() {
         assert!(validate_file_name("photo.jpg").is_ok());
         assert!(validate_file_name("").is_err());
+        assert!(validate_file_name(".").is_err());
         assert!(validate_file_name("..").is_err());
         assert!(validate_file_name("../secret").is_err());
         assert!(validate_file_name("a/b").is_err());
         assert!(validate_file_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn rejects_hidden_dotfile_names() {
+        for name in [".bashrc", ".profile", ".config", ".mghub-id.part"] {
+            assert!(validate_file_name(name).is_err(), "{name} was accepted");
+        }
+        assert!(validate_file_name("notes.txt").is_ok());
+        assert!(validate_file_name("a.b.c").is_ok());
     }
 
     #[test]
@@ -499,6 +657,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn commit_never_replaces_destination_created_after_pick() {
+        let dir = temp_dir("commit-race");
+        let picked = pick_destination(&dir, "report.txt", &[]);
+        let temp = dir.join(".mghub-race.part");
+        std::fs::write(&temp, b"incoming").unwrap();
+        // Simulate a local writer creating the picked name after selection.
+        std::fs::write(&picked, b"local").unwrap();
+
+        let committed = commit_no_replace(&temp, &picked).unwrap();
+
+        assert_eq!(committed.file_name().unwrap(), "report (1).txt");
+        assert_eq!(std::fs::read(&picked).unwrap(), b"local");
+        assert_eq!(std::fs::read(&committed).unwrap(), b"incoming");
+        assert!(!temp.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn streams_file_with_checksum() {
         let dir = temp_dir("roundtrip");
@@ -518,18 +694,59 @@ mod tests {
         });
 
         let mut progress = Vec::new();
-        let received_hash = receive_file_over(&mut reader, "t1", size as u64, &dest, |b| {
+        let received = receive_file_over(&mut reader, "t1", size as u64, &dest, |b| {
             progress.push(b)
         })
         .await
         .unwrap();
+        let received_hash = received.sha256;
         let sent_hash = sender.await.unwrap();
 
         assert_eq!(sent_hash, received_hash);
         assert_eq!(sent_hash, sha256_hex(&data));
+        assert_eq!(received.path, dest);
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert_eq!(*progress.last().unwrap(), size as u64);
         assert!(!partial_path(&dest, "t1").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_never_overwrites_existing_destination() {
+        let dir = temp_dir("no-overwrite");
+        let dest = dir.join("report.txt");
+        std::fs::write(&dest, b"older local file").unwrap();
+        let content = b"incoming bytes must get their own name";
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        write_chunk(&mut writer, content).await.unwrap();
+        write_message(
+            &mut writer,
+            &Message::TransferComplete(TransferComplete {
+                transfer_id: "no-overwrite".into(),
+                sha256: sha256_hex(content),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let received = receive_file_over(
+            &mut reader,
+            "no-overwrite",
+            content.len() as u64,
+            &dest,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"older local file");
+        assert_ne!(received.path, dest);
+        assert_eq!(
+            received.path.file_name().unwrap().to_str().unwrap(),
+            "report (1).txt"
+        );
+        assert_eq!(std::fs::read(&received.path).unwrap(), content);
+        assert!(!partial_path(&dest, "no-overwrite").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

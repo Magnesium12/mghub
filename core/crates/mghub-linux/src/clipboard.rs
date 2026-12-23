@@ -10,7 +10,7 @@
 //! watcher does not immediately broadcast it back to the peer.
 
 use std::io::{BufRead, BufReader, Read as _, Write as _};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -19,6 +19,7 @@ use base64::Engine as _;
 use mghub_core::clipboard::{validate_text, MAX_CLIPBOARD_BYTES};
 use mghub_core::Node;
 
+use crate::commands;
 use crate::config::adapters;
 
 /// How often X11 polls the clipboard for local changes.
@@ -191,7 +192,9 @@ fn spawn_wayland_backend(
 /// The watch command base64-encodes stdin and prints a newline, giving us a
 /// delimiter even when the copied text contains newlines or binary data.
 fn spawn_wayland_watcher(tx: Sender<BridgeEvent>) -> Result<(), String> {
-    let mut child = Command::new("wl-paste")
+    let mut command =
+        commands::command("wl-paste").ok_or_else(|| "trusted wl-paste was not found".to_string())?;
+    let mut child = command
         .args(["--watch", "sh", "-c", "base64 -w0; echo"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -329,7 +332,7 @@ fn run_wayland(
 /// Reads are capped at `MAX_CLIPBOARD_BYTES`; oversized selections are
 /// discarded and the child is killed rather than buffered.
 fn read_wayland_text() -> Option<String> {
-    let mut child = Command::new("wl-paste")
+    let mut child = commands::command("wl-paste")?
         .arg("--no-newline")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -354,7 +357,10 @@ fn read_wayland_text() -> Option<String> {
 }
 
 fn write_wayland(text: &str) -> std::io::Result<()> {
-    let mut child = Command::new("wl-copy")
+    let mut command = commands::command("wl-copy").ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "trusted wl-copy was not found")
+    })?;
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
