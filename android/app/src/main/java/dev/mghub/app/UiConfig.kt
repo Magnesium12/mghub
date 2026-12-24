@@ -13,12 +13,24 @@ internal object UiConfig {
     const val SCANNER_LOCK_MS = 2_500L
 
     val ONLINE_DOT_SIZE = 10.dp
-    val ONLINE_DOT_COLOR = Color(0xFF2E9D4F)
-    val DARK_PRIMARY = Color(0xFF8CC8FF)
+    val ONLINE_DOT_COLOR = Color(0xFF3FB950)
+    val DARK_PRIMARY = Color(0xFF58A6FF)
     val LIGHT_PRIMARY = Color(0xFF1B6FC4)
 
-    val FIND_ALERT_BACKGROUND = Color(0xFF101418)
-    val FIND_ALERT_FOREGROUND = Color.White
+    // Console-inspired dark palette shared by every screen.
+    val BACKGROUND = Color(0xFF0D1117)
+    val SURFACE = Color(0xFF161B22)
+    val SURFACE_RAISED = Color(0xFF21262D)
+    val TEXT_PRIMARY = Color(0xFFE6EDF3)
+    val TEXT_SECONDARY = Color(0xFF8B949E)
+    val ACCENT = Color(0xFF58A6FF)
+    val BORDER = Color(0xFF30363D)
+    val SUCCESS = Color(0xFF3FB950)
+    val WARNING = Color(0xFFD29922)
+    val ERROR = Color(0xFFF85149)
+
+    val FIND_ALERT_BACKGROUND = BACKGROUND
+    val FIND_ALERT_FOREGROUND = TEXT_PRIMARY
     val FIND_ALERT_PADDING = 32.dp
 
     val SCREEN_PADDING = 24.dp

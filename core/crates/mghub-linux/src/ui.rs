@@ -57,6 +57,7 @@ pub fn build(
     data_dir: PathBuf,
 ) -> Rc<Ui> {
     install_css();
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -82,7 +83,8 @@ pub fn build(
     pair_btn.add_css_class("suggested-action");
     header.pack_end(&pair_btn);
 
-    let settings_btn = gtk::Button::with_label("Settings");
+    let settings_btn = gtk::Button::from_icon_name("emblem-system-symbolic");
+    settings_btn.set_tooltip_text(Some("Settings"));
     header.pack_end(&settings_btn);
 
     let banner = adw::Banner::new("");
@@ -1962,7 +1964,8 @@ fn page_outer(column: &gtk::Box) -> gtk::Box {
     outer
 }
 
-/// Load small application styles (large pairing code typography).
+/// Load application styles: console typography, dark palette and pairing code
+/// emphasis.
 fn install_css() {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
@@ -1970,12 +1973,59 @@ fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&format!(
         r#"
+        @define-color window_bg_color #0d1117;
+        @define-color window_fg_color #e6edf3;
+        @define-color view_bg_color #0d1117;
+        @define-color view_fg_color #e6edf3;
+        @define-color headerbar_bg_color #0d1117;
+        @define-color headerbar_fg_color #e6edf3;
+        @define-color headerbar_border_color #21262d;
+        @define-color headerbar_backdrop_color #0d1117;
+        @define-color card_bg_color #161b22;
+        @define-color card_fg_color #e6edf3;
+        @define-color popover_bg_color #161b22;
+        @define-color popover_fg_color #e6edf3;
+        @define-color dialog_bg_color #161b22;
+        @define-color dialog_fg_color #e6edf3;
+        @define-color sidebar_bg_color #0d1117;
+        @define-color sidebar_fg_color #e6edf3;
+        @define-color accent_bg_color #1f6feb;
+        @define-color accent_fg_color #ffffff;
+        @define-color accent_color #58a6ff;
+        @define-color warning_color #d29922;
+        @define-color error_color #f85149;
+        @define-color success_color #3fb950;
+
+        window, popover, tooltip, window * {{
+            font-family: "Fira Code", "FiraCode Nerd Font Mono", "JetBrains Mono",
+                "DejaVu Sans Mono", monospace;
+        }}
+        window {{
+            background-color: #0d1117;
+            color: #e6edf3;
+        }}
+        headerbar {{
+            background-color: #0d1117;
+            border-bottom: 1px solid #21262d;
+            box-shadow: none;
+        }}
+        headerbar .title {{
+            color: #e6edf3;
+            font-weight: 700;
+        }}
+        .dim-label {{
+            color: #8b949e;
+        }}
+        .warning {{
+            color: #d29922;
+        }}
         .pair-code {{
             font-family: monospace;
             font-size: {font_size}px;
             font-weight: {font_weight};
             letter-spacing: {letter_spacing}px;
             padding-left: {padding_left}px;
+            color: #58a6ff;
         }}
         .find-alert {{
             background-color: {background};

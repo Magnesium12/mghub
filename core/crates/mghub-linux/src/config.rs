@@ -50,8 +50,8 @@ pub mod ui {
     pub const PAIR_CODE_LETTER_SPACING_PX: u32 = 10;
     pub const PAIR_CODE_PADDING_LEFT_PX: u32 = 10;
     /// Colors used by CSS for pairing codes and find alerts.
-    pub const FIND_ALERT_BACKGROUND: &str = "#1b1b1f";
-    pub const FIND_ALERT_FOREGROUND: &str = "#ffffff";
+    pub const FIND_ALERT_BACKGROUND: &str = "#0d1117";
+    pub const FIND_ALERT_FOREGROUND: &str = "#e6edf3";
     /// Poll cadence while a source refresh is in flight in the cast dialog.
     pub const SOURCE_REFRESH_POLL_MS: u64 = 100;
 }

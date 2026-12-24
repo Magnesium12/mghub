@@ -14,7 +14,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
@@ -22,8 +21,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -35,6 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -255,14 +256,65 @@ private sealed interface Screen {
     data class SendFile(val file: File) : Screen
 }
 
+private fun TextStyle.console(): TextStyle = copy(fontFamily = FontFamily.Monospace)
+
+private val BaseTypography = Typography()
+
+private val MghubTypography = Typography(
+    displayLarge = BaseTypography.displayLarge.console(),
+    displayMedium = BaseTypography.displayMedium.console(),
+    displaySmall = BaseTypography.displaySmall.console(),
+    headlineLarge = BaseTypography.headlineLarge.console(),
+    headlineMedium = BaseTypography.headlineMedium.console(),
+    headlineSmall = BaseTypography.headlineSmall.console(),
+    titleLarge = BaseTypography.titleLarge.console(),
+    titleMedium = BaseTypography.titleMedium.console(),
+    titleSmall = BaseTypography.titleSmall.console(),
+    bodyLarge = BaseTypography.bodyLarge.console(),
+    bodyMedium = BaseTypography.bodyMedium.console(),
+    bodySmall = BaseTypography.bodySmall.console(),
+    labelLarge = BaseTypography.labelLarge.console(),
+    labelMedium = BaseTypography.labelMedium.console(),
+    labelSmall = BaseTypography.labelSmall.console(),
+)
+
+private val MghubDarkColors = darkColorScheme(
+    primary = UiConfig.ACCENT,
+    onPrimary = UiConfig.BACKGROUND,
+    primaryContainer = Color(0xFF1F3A5F),
+    onPrimaryContainer = Color(0xFFD6E8FF),
+    secondary = UiConfig.SUCCESS,
+    onSecondary = UiConfig.BACKGROUND,
+    secondaryContainer = Color(0xFF1B3A26),
+    onSecondaryContainer = Color(0xFFC6F6D5),
+    tertiary = UiConfig.WARNING,
+    onTertiary = UiConfig.BACKGROUND,
+    background = UiConfig.BACKGROUND,
+    onBackground = UiConfig.TEXT_PRIMARY,
+    surface = UiConfig.BACKGROUND,
+    onSurface = UiConfig.TEXT_PRIMARY,
+    surfaceVariant = UiConfig.SURFACE,
+    onSurfaceVariant = UiConfig.TEXT_SECONDARY,
+    surfaceContainerLowest = UiConfig.BACKGROUND,
+    surfaceContainerLow = UiConfig.SURFACE,
+    surfaceContainer = UiConfig.SURFACE,
+    surfaceContainerHigh = UiConfig.SURFACE,
+    surfaceContainerHighest = UiConfig.SURFACE_RAISED,
+    outline = UiConfig.BORDER,
+    outlineVariant = UiConfig.SURFACE_RAISED,
+    error = UiConfig.ERROR,
+    onError = UiConfig.BACKGROUND,
+    errorContainer = Color(0xFF3B1219),
+    onErrorContainer = Color(0xFFFFB4AB),
+)
+
 @Composable
 fun MghubTheme(content: @Composable () -> Unit) {
-    val scheme = if (isSystemInDarkTheme()) {
-        darkColorScheme(primary = UiConfig.DARK_PRIMARY)
-    } else {
-        lightColorScheme(primary = UiConfig.LIGHT_PRIMARY)
-    }
-    MaterialTheme(colorScheme = scheme, content = content)
+    MaterialTheme(
+        colorScheme = MghubDarkColors,
+        typography = MghubTypography,
+        content = content,
+    )
 }
 
 @Composable
